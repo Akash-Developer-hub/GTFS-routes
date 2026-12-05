@@ -28,12 +28,9 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 import sys
 
-if sys.platform == "win32":
-    try:
-        import ctypes
-        ctypes.windll.winmm.timeBeginPeriod(1)
-    except Exception:
-        pass
+# NOTE: timeBeginPeriod(1) was removed. Forcing a 1 ms system-wide timer
+# resolution makes Windows wake every core ~1000x/s and raises CPU usage for
+# the whole machine.
 
 from fastapi import FastAPI, HTTPException, Query, Response
 from pydantic import BaseModel, Field
@@ -342,10 +339,15 @@ def _open_db(db_path: Path):
     conn.execute("PRAGMA cache_size=-65536")    # 64 MB page cache
     conn.execute("PRAGMA mmap_size=1073741824") # 1 GB memory-mapped I/O
     conn.execute("PRAGMA temp_store=MEMORY")
-    try:
-        conn.execute("PRAGMA threads=4")
-    except Exception:
-        pass
+    # PRAGMA threads=4 was removed: it let every request spawn 4 extra sort
+    # threads, so concurrent requests saturated every core. Opt back in with
+    # SQLITE_SORT_THREADS=N if needed.
+    _sqlite_threads = int(os.environ.get("SQLITE_SORT_THREADS", "0").split("#", 1)[0].strip() or 0)
+    if _sqlite_threads > 0:
+        try:
+            conn.execute(f"PRAGMA threads={_sqlite_threads}")
+        except Exception:
+            pass
     try:
         yield conn
     finally:
