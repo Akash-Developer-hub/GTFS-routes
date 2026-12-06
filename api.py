@@ -389,9 +389,39 @@ def _db_or_region(region: Optional[str] = None, mode: str = DEFAULT_MODE):
 
 # ── Regions & Multi-Database Discovery (Dynamic / No Hardcoding) ──────────────
 
+class _BoundedCache(dict):
+    """
+    A dict that holds at most `max_entries` items, evicting the oldest-inserted
+    entries first. Request-keyed caches (lat/lon, time of day, search text)
+    otherwise grow without limit and eventually exhaust the server's memory.
+    """
+
+    def __init__(self, max_entries: int):
+        super().__init__()
+        self.max_entries = max_entries
+
+    def __setitem__(self, key, value):
+        if key in self:
+            # Re-insert so a refreshed entry counts as newest.
+            super().__delitem__(key)
+        super().__setitem__(key, value)
+        while len(self) > self.max_entries:
+            try:
+                super().__delitem__(next(iter(self)))
+            except (StopIteration, KeyError, RuntimeError):
+                break
+
+
+def _cache_limit(env_name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(env_name, default)))
+    except ValueError:
+        return default
+
+
 _REGION_CACHE: dict = {}
 _AGENCY_COUNTS_CACHE: dict = {}
-_GEOCODE_CACHE: dict = {}
+_GEOCODE_CACHE: dict = _BoundedCache(_cache_limit("CACHE_MAX_GEOCODE", 20000))
 _GEOCODE_LOCK = threading.Lock()
 _GEOCODE_INFLIGHT: set = set()
 _GEOCODE_CLIENT = httpx.Client(
@@ -399,9 +429,9 @@ _GEOCODE_CLIENT = httpx.Client(
     headers={"User-Agent": "GTFSHierarchicalLocator/1.0"},
     limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
 )
-_ROUTES_RUNNING_CACHE: dict = {}
+_ROUTES_RUNNING_CACHE: dict = _BoundedCache(_cache_limit("CACHE_MAX_ROUTES_RUNNING", 500))
 _ROUTES_RUNNING_LOCK = threading.Lock()
-_ROUTES_NEARBY_CACHE: dict = {}
+_ROUTES_NEARBY_CACHE: dict = _BoundedCache(_cache_limit("CACHE_MAX_ROUTES_NEARBY", 2000))
 _ROUTES_NEARBY_LOCK = threading.Lock()
 _SHAPES_CACHE: dict = {}
 _SHAPES_LOCK = threading.Lock()
@@ -1323,12 +1353,15 @@ class _SpatialGrid:
         self.grid: dict[tuple[int, int], list[dict]] = {}
         self.parent_stations: dict[str, dict] = {}
         self.mtime: Optional[float] = None
+        self._rebuild_lock = threading.Lock()
         self._build()
 
     def _build(self):
-        self.mtime = self.db_path.stat().st_mtime
-        self.grid.clear()
-        self.parent_stations.clear()
+        # Build into fresh dicts and swap at the end, so concurrent queries never
+        # see a half-built (cleared) grid during a rebuild.
+        mtime = self.db_path.stat().st_mtime
+        grid: dict[tuple[int, int], list[dict]] = {}
+        parent_stations: dict[str, dict] = {}
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
@@ -1353,14 +1386,23 @@ class _SpatialGrid:
             if lat == 0.0 and lon == 0.0:
                 continue
             if has_loc_type and str(s.get("location_type")) == "1":
-                self.parent_stations[s["stop_id"]] = s
+                parent_stations[s["stop_id"]] = s
             cell = (int(lat / 0.01), int(lon / 0.01))
-            self.grid.setdefault(cell, []).append(s)
+            grid.setdefault(cell, []).append(s)
         conn.close()
+        self.grid = grid
+        self.parent_stations = parent_stations
+        self.mtime = mtime
 
     def query(self, lat: float, lon: float, radius_km: float) -> list[dict]:
         if self.db_path.stat().st_mtime != self.mtime:
-            self._build()
+            # One thread rebuilds; the others keep using the current grid.
+            if self._rebuild_lock.acquire(blocking=False):
+                try:
+                    if self.db_path.stat().st_mtime != self.mtime:
+                        self._build()
+                finally:
+                    self._rebuild_lock.release()
         delta_lat = radius_km / 111.0
         cos_lat = math.cos(math.radians(lat))
         delta_lon = radius_km / (111.0 * max(0.01, cos_lat))
@@ -2596,25 +2638,35 @@ def departures_nearby(
             params.append(route_type)
 
         ph_stops = ",".join("?" * len(platform_ids))
-        ph_services = ",".join("?" * len(all_active))
 
+        # Active services are filtered in Python, not with `service_id IN (...)`:
+        # national feeds (e.g. Switzerland) have tens of thousands of active
+        # service_ids, which exceeds SQLite's bound-parameter limit or makes the
+        # planner scan trips by service. Driving from the stop/time index and
+        # checking the set per row stays fast for any feed size.
+        # The window bounds how many rows a busy hub can make us sort.
+        window_end = _secs_to_hhmm(from_secs + _NEARBY_DEPARTURE_WINDOW_SECS) + ":00"
         query = f"""
             SELECT st.stop_id, s.stop_name, st.departure_time,
                    r.route_id, r.route_short_name, r.route_long_name, r.route_type, r.route_color,
-                   t.trip_id, t.trip_headsign, t.direction_id
+                   t.trip_id, t.trip_headsign, t.direction_id, t.service_id
             FROM stop_times st
             JOIN stops s ON st.stop_id = s.stop_id
             JOIN trips t ON st.trip_id = t.trip_id
             JOIN routes r ON t.route_id = r.route_id
             WHERE st.stop_id IN ({ph_stops})
-              AND t.service_id IN ({ph_services})
               AND st.departure_time >= ?
+              AND st.departure_time < ?
               {route_filter_sql}
             ORDER BY st.departure_time ASC
-            LIMIT 200
         """
-        full_params = [*platform_ids, *all_active, from_hhmmss, *params]
-        rows = conn.execute(query, full_params).fetchall()
+        full_params = [*platform_ids, from_hhmmss, window_end, *params]
+        rows = []
+        for row in conn.execute(query, full_params):
+            if row["service_id"] in all_active:
+                rows.append(row)
+                if len(rows) >= 200:
+                    break
 
         grouped_deps: dict[tuple, dict] = {}
         for r in rows:
@@ -3135,11 +3187,41 @@ def _parse_at(at: Optional[str]) -> tuple[date, int]:
     )
 
 
+_NEARBY_DEPARTURE_WINDOW_SECS = _cache_limit("NEARBY_DEPARTURE_WINDOW_SECS", 6 * 3600)
+
+# (db file, db mtime, date) -> frozenset of active service_ids. National feeds
+# have tens of thousands of services; recomputing them on every request was a
+# major per-request cost.
+_ACTIVE_SERVICES_CACHE: dict = _BoundedCache(_cache_limit("CACHE_MAX_ACTIVE_SERVICES", 64))
+_ACTIVE_SERVICES_LOCK = threading.Lock()
+
+
 def _active_services(conn: sqlite3.Connection, on_date: date) -> set[str]:
     """
     Return the set of service_ids active on *on_date*, applying calendar_dates
     exceptions (type 1 = added, type 2 = removed) on top of the base calendar.
+    Cached per database file and date; callers get their own mutable copy.
     """
+    cache_key = None
+    try:
+        db_file = conn.execute("PRAGMA database_list").fetchone()[2]
+        if db_file:
+            cache_key = (db_file, os.path.getmtime(db_file), on_date.isoformat())
+    except Exception:
+        cache_key = None
+    if cache_key is not None:
+        hit = _ACTIVE_SERVICES_CACHE.get(cache_key)
+        if hit is not None:
+            return set(hit)
+
+    active = _compute_active_services(conn, on_date)
+    if cache_key is not None:
+        with _ACTIVE_SERVICES_LOCK:
+            _ACTIVE_SERVICES_CACHE[cache_key] = frozenset(active)
+    return active
+
+
+def _compute_active_services(conn: sqlite3.Connection, on_date: date) -> set[str]:
     day_col = _DAY_COLS[on_date.weekday()]
     date_str = on_date.strftime("%Y%m%d")
 
@@ -3179,13 +3261,17 @@ def _active_services(conn: sqlite3.Connection, on_date: date) -> set[str]:
     return active
 
 
-_ACTIVE_ROUTES_FOR_DATE_CACHE: dict[tuple[str, str], set[str]] = {}
+# Keyed by date, so these grew by one set of entries per database every day.
+_ACTIVE_ROUTES_FOR_DATE_CACHE: dict[tuple[str, str], set[str]] = _BoundedCache(
+    _cache_limit("CACHE_MAX_ACTIVE_ROUTES_FOR_DATE", 64))
 _ACTIVE_ROUTES_LOCK = threading.Lock()
-_ACTIVE_ROUTE_ROWS_CACHE: dict[tuple, list[dict]] = {}
+_ACTIVE_ROUTE_ROWS_CACHE: dict[tuple, list[dict]] = _BoundedCache(
+    _cache_limit("CACHE_MAX_ACTIVE_ROUTE_ROWS", 256))
 _ACTIVE_ROUTE_ROWS_LOCK = threading.Lock()
 _ROUTE_STATIC_META_CACHE: dict[tuple[str, str], dict] = {}
 _ROUTE_STATIC_META_LOCK = threading.Lock()
-_ROUTE_TRIPS_TODAY_CACHE: dict[tuple[str, str, str], int] = {}
+_ROUTE_TRIPS_TODAY_CACHE: dict[tuple[str, str, str], int] = _BoundedCache(
+    _cache_limit("CACHE_MAX_ROUTE_TRIPS_TODAY", 200000))
 _ROUTE_TRIPS_TODAY_LOCK = threading.Lock()
 
 
