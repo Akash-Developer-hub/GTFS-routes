@@ -2631,46 +2631,82 @@ def departures_nearby(
                 "departures": [],
             }
 
-        route_filter_sql = ""
-        params: list = []
+        allowed_route_ids: Optional[set[str]] = None
         if route_type is not None:
-            route_filter_sql = " AND CAST(r.route_type AS INTEGER) = ?"
-            params.append(route_type)
+            allowed_route_ids = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT route_id FROM routes WHERE CAST(route_type AS INTEGER) = ?",
+                    (route_type,),
+                ).fetchall()
+            }
+            if not allowed_route_ids:
+                if response:
+                    response.headers["Cache-Control"] = "public, max-age=30"
+                return {
+                    "coverage": True,
+                    "timezone": str(tz),
+                    "at": on_date.isoformat() + "T" + _secs_to_hhmm(from_secs),
+                    "departures": [],
+                }
 
         ph_stops = ",".join("?" * len(platform_ids))
 
         # Active services are filtered in Python, not with `service_id IN (...)`:
         # national feeds (e.g. Switzerland) have tens of thousands of active
         # service_ids, which exceeds SQLite's bound-parameter limit or makes the
-        # planner scan trips by service. Driving from the stop/time index and
-        # checking the set per row stays fast for any feed size.
-        # The window bounds how many rows a busy hub can make us sort.
-        window_end = _secs_to_hhmm(from_secs + _NEARBY_DEPARTURE_WINDOW_SECS) + ":00"
+        # planner scan trips by service.
+        # Scan in progressive time windows (30m -> 2h -> full window) without
+        # joining stops/routes so busy hubs finish in the first small window
+        # instead of sorting tens of thousands of rows over 6 hours.
+        window_offsets = sorted({w for w in (1800, 7200, _NEARBY_DEPARTURE_WINDOW_SECS) if w > 0 and w <= _NEARBY_DEPARTURE_WINDOW_SECS})
+        if not window_offsets:
+            window_offsets = [_NEARBY_DEPARTURE_WINDOW_SECS]
+
         query = f"""
-            SELECT st.stop_id, s.stop_name, st.departure_time,
-                   r.route_id, r.route_short_name, r.route_long_name, r.route_type, r.route_color,
-                   t.trip_id, t.trip_headsign, t.direction_id, t.service_id
+            SELECT st.stop_id, st.departure_time,
+                   t.route_id, t.trip_id, t.trip_headsign, t.direction_id, t.service_id
             FROM stop_times st
-            JOIN stops s ON st.stop_id = s.stop_id
             JOIN trips t ON st.trip_id = t.trip_id
-            JOIN routes r ON t.route_id = r.route_id
             WHERE st.stop_id IN ({ph_stops})
               AND st.departure_time >= ?
               AND st.departure_time < ?
-              {route_filter_sql}
             ORDER BY st.departure_time ASC
         """
-        full_params = [*platform_ids, from_hhmmss, window_end, *params]
         rows = []
-        for row in conn.execute(query, full_params):
-            if row["service_id"] in all_active:
+        win_start = from_secs
+        for offset in window_offsets:
+            win_end = from_secs + offset
+            start_str = _secs_to_hhmm(win_start) + ":00"
+            end_str = _secs_to_hhmm(win_end) + ":00"
+            for row in conn.execute(query, [*platform_ids, start_str, end_str]):
+                if row["service_id"] not in all_active:
+                    continue
+                if allowed_route_ids is not None and row["route_id"] not in allowed_route_ids:
+                    continue
                 rows.append(row)
                 if len(rows) >= 200:
                     break
+            win_start = win_end
+            if len(rows) >= 200:
+                break
+
+        route_info_map: dict[str, sqlite3.Row] = {}
+        if rows:
+            matched_rids = list({r["route_id"] for r in rows})
+            ph_rids = ",".join("?" * len(matched_rids))
+            for rrow in conn.execute(
+                f"SELECT route_id, route_short_name, route_long_name, route_type, route_color FROM routes WHERE route_id IN ({ph_rids})",
+                matched_rids,
+            ).fetchall():
+                route_info_map[rrow["route_id"]] = rrow
 
         grouped_deps: dict[tuple, dict] = {}
         for r in rows:
             rid = r["route_id"]
+            rinfo = route_info_map.get(rid)
+            if rinfo is None:
+                continue
             dir_id = str(r["direction_id"]) if r["direction_id"] is not None else "0"
             headsign = r["trip_headsign"] or ""
             group_key = (rid, dir_id, headsign)
@@ -2678,13 +2714,14 @@ def departures_nearby(
             sid = r["stop_id"]
             stop_info = stop_map.get(sid, {})
             dist_m = stop_info.get("distance_m", 0)
+            stop_name = stop_info.get("stop_name", "")
 
             dep_time_str = r["departure_time"]
             dep_parts = dep_time_str.split(":")
             dep_secs = int(dep_parts[0]) * 3600 + int(dep_parts[1]) * 60 + int(dep_parts[2])
             mins_until = max(0, (dep_secs - from_secs) // 60)
 
-            color = r["route_color"]
+            color = rinfo["route_color"]
             if color:
                 color = f"#{color}" if not str(color).startswith("#") else color
             else:
@@ -2693,14 +2730,14 @@ def departures_nearby(
             if group_key not in grouped_deps:
                 grouped_deps[group_key] = {
                     "route_id": rid,
-                    "short_name": r["route_short_name"] or r["route_long_name"] or rid,
-                    "long_name": r["route_long_name"] or "",
-                    "route_type": int(r["route_type"]),
+                    "short_name": rinfo["route_short_name"] or rinfo["route_long_name"] or rid,
+                    "long_name": rinfo["route_long_name"] or "",
+                    "route_type": int(rinfo["route_type"]),
                     "color": color,
                     "headsign": headsign,
                     "direction_id": dir_id,
                     "stop_id": sid,
-                    "stop_name": r["stop_name"],
+                    "stop_name": stop_name,
                     "distance_m": dist_m,
                     "next_departures": [],
                 }

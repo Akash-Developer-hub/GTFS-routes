@@ -10,13 +10,14 @@ Fetches, validates, parses, normalizes and updates CacheStore with:
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import sys
 import time
 import uuid
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -535,12 +536,9 @@ def _parse_alert(entity, feed_source: str) -> Dict[str, Any]:
     }
 
 
-if sys.platform == "win32":
-    try:
-        import ctypes
-        ctypes.windll.winmm.timeBeginPeriod(1)
-    except Exception:
-        pass
+# NOTE: timeBeginPeriod(1) was removed. Forcing a 1 ms system-wide timer
+# resolution makes Windows wake every core ~1000x/s and raises CPU usage for
+# the whole machine. GIL yields below use sleep(0), which needs no timer.
 
 
 def parse_feed_message(content: bytes, feed_name: str) -> Tuple[List[Dict[str, Any]], str]:
@@ -557,8 +555,8 @@ def parse_feed_message(content: bytes, feed_name: str) -> Tuple[List[Dict[str, A
     for entity in msg.entity:
         entity_count += 1
         # Frequent cooperative GIL yield (2ms every 100 entities) keeps HTTP response times sub-50ms
-        if entity_count % 100 == 0:
-            time.sleep(0.002)
+        if entity_count % 500 == 0:
+            time.sleep(0)
 
         if getattr(entity, "is_deleted", False):
             entities.append({"entity_id": entity.id, "is_deleted": True})
@@ -574,14 +572,14 @@ def parse_feed_message(content: bytes, feed_name: str) -> Tuple[List[Dict[str, A
 
 
 _SYNC_HTTP_CLIENT: Optional[httpx.Client] = None
+_LAST_PAYLOAD_DIGEST: Dict[str, bytes] = {}
 
 def _get_sync_http_client(timeout: float = 15.0) -> httpx.Client:
     global _SYNC_HTTP_CLIENT
     if _SYNC_HTTP_CLIENT is None:
-        user_agent = os.environ.get(
-            "REALTIME_USER_AGENT",
-            "GTFS-LiveTransit/2.0 (+https://github.com/gtfsroutes; contact@ovapi.nl)"
-        ).strip()
+        # Set REALTIME_USER_AGENT to identify your app with a real contact address,
+        # e.g. "myapp-realtime/2.0 (ops@yourdomain.com)"
+        user_agent = os.environ.get("REALTIME_USER_AGENT", "gtfsroutes-realtime/2.0").strip()
         headers = {
             "User-Agent": user_agent,
             "Accept": "application/x-protobuf, application/octet-stream;q=0.9, */*;q=0.8",
@@ -603,13 +601,6 @@ def _download_and_parse_worker(url: str, headers: dict, feed_name: str, timeout:
         client_name = os.environ.get("ENTUR_CLIENT_NAME", os.environ.get("REALTIME_CLIENT_NAME", "zeus-gtfsroutes")).strip()
         req_headers["ET-Client-Name"] = client_name
 
-    # ovapi.nl requires conditional caching headers (If-Modified-Since / If-None-Match) to bypass HAProxy 429 scrape filter
-    lowered_req = {k.lower(): v for k, v in req_headers.items()}
-    if "ovapi.nl" in url and "if-modified-since" not in lowered_req and "if-none-match" not in lowered_req:
-        req_headers["If-Modified-Since"] = (
-            datetime.now(timezone.utc) - timedelta(hours=2)
-        ).strftime("%a, %d %b %Y %H:%M:%S GMT")
-
     resp = client.get(url, headers=req_headers)
     status_code = resp.status_code
     resp_headers = dict(resp.headers)
@@ -621,7 +612,14 @@ def _download_and_parse_worker(url: str, headers: dict, feed_name: str, timeout:
     content = resp.content
     if not content or len(content) < 4:
         raise ValueError(f"Received empty or truncated payload ({len(content)} bytes)")
+    # Skip the expensive protobuf parse + index rebuild when the upstream
+    # payload is byte-identical to the previous one (servers often ignore
+    # conditional headers and resend the same snapshot).
+    digest = hashlib.blake2b(content, digest_size=16).digest()
+    if _LAST_PAYLOAD_DIGEST.get(url) == digest:
+        return 304, resp_headers, [], "DIFFERENTIAL"
     entities, inc = parse_feed_message(content, feed_name)
+    _LAST_PAYLOAD_DIGEST[url] = digest
     return status_code, resp_headers, entities, inc
 
 
@@ -643,10 +641,7 @@ class RealtimePoller:
     async def start(self) -> None:
         self._running = True
         client_name = os.environ.get("ENTUR_CLIENT_NAME", os.environ.get("REALTIME_CLIENT_NAME", "zeus-gtfsroutes")).strip()
-        user_agent = os.environ.get(
-            "REALTIME_USER_AGENT",
-            "GTFS-LiveTransit/2.0 (+https://github.com/gtfsroutes; contact@ovapi.nl)"
-        ).strip()
+        user_agent = os.environ.get("REALTIME_USER_AGENT", "gtfsroutes-realtime/2.0").strip()
         headers = {
             "User-Agent": user_agent,
             "Accept": "application/x-protobuf, application/octet-stream;q=0.9, */*;q=0.8",
@@ -835,12 +830,16 @@ class RealtimePoller:
             else:
                 meta.health_state = HealthState.UNAVAILABLE
 
+            # Exponential backoff on consecutive failures so a blocked/down host
+            # isn't hammered: interval * 2^(n-1), capped at 30 minutes.
+            backoff = min(cfg.interval * (2 ** min(meta.error_count - 1, 10)), 1800)
+            cfg.interval_override = backoff
             log.warning(
-                "Fetch failed for %s (attempt %d/%d, state=%s): %s",
+                "Fetch failed for %s (%d consecutive failures, state=%s, next try in %ds): %s",
                 cfg.name,
                 meta.error_count,
-                self.max_retries,
                 meta.health_state.value,
+                backoff,
                 last_exc,
             )
             # Update metadata only, leaving the existing entity snapshot intact!

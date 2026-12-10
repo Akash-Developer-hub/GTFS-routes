@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from abc import ABC, abstractmethod
@@ -31,6 +32,14 @@ from .models import (
 )
 
 log = logging.getLogger("gtfs_realtime.cache")
+
+_FEED_PREFIX_RE = re.compile(r"^f\d+_")
+
+
+def _strip_feed_prefix(val: str) -> Optional[str]:
+    """Strip merged-feed static GTFS prefix (e.g. 'f28_396' -> '396'), or None if unprefixed."""
+    m = _FEED_PREFIX_RE.match(val)
+    return val[m.end():] if m else None
 
 
 class CacheStore(ABC):
@@ -143,8 +152,10 @@ class MemoryCacheStore(CacheStore):
         count = 0
         for entity_id, e in entities.items():
             count += 1
-            if count % 150 == 0:
-                time.sleep(0.002)
+            # Release the GIL briefly so request threads stay responsive
+            # (sleep(0) yields without a timer wait or busy spinning).
+            if count % 500 == 0:
+                time.sleep(0)
 
             # Route
             route_id = e.get("route_id")
@@ -237,6 +248,14 @@ class MemoryCacheStore(CacheStore):
         metadata: FeedMetadata,
         is_differential: bool = False,
     ) -> None:
+        # Fast path: an empty differential update (HTTP 304 / 429 / no-op) changes
+        # no entities, so skip re-copying the feed and rebuilding its indices.
+        if is_differential and not entities:
+            async with self._lock:
+                metadata.entity_count = len(self._feeds.get(feed_name, {}))
+                self._metadata[feed_name] = metadata
+            return
+
         async with self._lock:
             current_feed = self._feeds.get(feed_name, {})
 
@@ -280,11 +299,12 @@ class MemoryCacheStore(CacheStore):
 
     async def get_by_route(self, route_id: str) -> RouteRealtime:
         rid = str(route_id)
+        stripped_rid = _strip_feed_prefix(rid)
         res = RouteRealtime(route_id=rid)
         async with self._lock:
             for feed_name, indices in self._feed_indices.items():
                 by_r = indices[0] if indices else {}
-                eids = by_r.get(rid)
+                eids = by_r.get(rid) or (by_r.get(stripped_rid) if stripped_rid else None)
                 if not eids:
                     continue
                 feed_items = self._feeds.get(feed_name, {})
@@ -302,11 +322,12 @@ class MemoryCacheStore(CacheStore):
 
     async def get_by_trip(self, trip_id: str) -> TripRealtime:
         tid = str(trip_id)
+        stripped_tid = _strip_feed_prefix(tid)
         res = TripRealtime(trip_id=tid)
         async with self._lock:
             for feed_name, indices in self._feed_indices.items():
                 by_t = indices[1] if indices else {}
-                eids = by_t.get(tid)
+                eids = by_t.get(tid) or (by_t.get(stripped_tid) if stripped_tid else None)
                 if not eids:
                     continue
                 feed_items = self._feeds.get(feed_name, {})
@@ -322,11 +343,13 @@ class MemoryCacheStore(CacheStore):
 
     async def get_by_stop(self, stop_id: str) -> StopRealtime:
         sid = str(stop_id)
+        stripped_sid = _strip_feed_prefix(sid)
+        match_sids = {sid, stripped_sid} if stripped_sid else {sid}
         res = StopRealtime(stop_id=sid)
         async with self._lock:
             for feed_name, indices in self._feed_indices.items():
                 by_s = indices[2] if indices else {}
-                eids = by_s.get(sid)
+                eids = by_s.get(sid) or (by_s.get(stripped_sid) if stripped_sid else None)
                 if not eids:
                     continue
                 feed_items = self._feeds.get(feed_name, {})
@@ -336,7 +359,7 @@ class MemoryCacheStore(CacheStore):
                         continue
                     if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
                         for stu in item.get("stop_time_updates", []):
-                            if str(stu.get("stop_id")) == sid:
+                            if str(stu.get("stop_id")) in match_sids:
                                 res.upcoming_updates.append({
                                     "trip_id": item.get("trip_id"),
                                     "route_id": item.get("route_id"),
@@ -539,8 +562,11 @@ class RedisCacheStore(CacheStore):
 
     async def get_by_route(self, route_id: str) -> RouteRealtime:
         rid = str(route_id)
+        stripped_rid = _strip_feed_prefix(rid)
         res = RouteRealtime(route_id=rid)
         refs = await self._r.smembers(f"{self._prefix}idx:route:{rid}")
+        if not refs and stripped_rid:
+            refs = await self._r.smembers(f"{self._prefix}idx:route:{stripped_rid}")
         for feed_name, item in await self._resolve_refs(refs):
             if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
                 res.trip_updates.append(TripUpdate(**item))
@@ -552,8 +578,11 @@ class RedisCacheStore(CacheStore):
 
     async def get_by_trip(self, trip_id: str) -> TripRealtime:
         tid = str(trip_id)
+        stripped_tid = _strip_feed_prefix(tid)
         res = TripRealtime(trip_id=tid)
         refs = await self._r.smembers(f"{self._prefix}idx:trip:{tid}")
+        if not refs and stripped_tid:
+            refs = await self._r.smembers(f"{self._prefix}idx:trip:{stripped_tid}")
         for feed_name, item in await self._resolve_refs(refs):
             if (feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name) and not res.trip_update:
                 res.trip_update = TripUpdate(**item)
@@ -563,12 +592,16 @@ class RedisCacheStore(CacheStore):
 
     async def get_by_stop(self, stop_id: str) -> StopRealtime:
         sid = str(stop_id)
+        stripped_sid = _strip_feed_prefix(sid)
+        match_sids = {sid, stripped_sid} if stripped_sid else {sid}
         res = StopRealtime(stop_id=sid)
         refs = await self._r.smembers(f"{self._prefix}idx:stop:{sid}")
+        if not refs and stripped_sid:
+            refs = await self._r.smembers(f"{self._prefix}idx:stop:{stripped_sid}")
         for feed_name, item in await self._resolve_refs(refs):
             if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
                 for stu in item.get("stop_time_updates", []):
-                    if str(stu.get("stop_id")) == sid:
+                    if str(stu.get("stop_id")) in match_sids:
                         res.upcoming_updates.append({
                             "trip_id": item.get("trip_id"),
                             "route_id": item.get("route_id"),
