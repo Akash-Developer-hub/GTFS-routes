@@ -1152,7 +1152,16 @@ def _find_db_for_entity(
     if cached_p is not None and cached_p.is_file():
         return cached_p
 
-    # Fallback scan across remaining DBs (mainly for unvisited trip_ids)
+    # Pre-indexed entities (stop, route, agency) are fully synced in the multi-DB
+    # index: a miss means the ID does not exist in any DB -> return 404 immediately
+    # without scanning every SQLite file on disk.
+    if entity_type != "trip":
+        raise HTTPException(
+            status_code=404,
+            detail=f"{col} '{entity_id}' not found",
+        )
+
+    # Fallback scan across remaining DBs (only for unvisited trip_ids)
     for p in _list_available_sqlite_paths():
         if default_db and p.resolve() == default_db.resolve():
             continue
@@ -1167,7 +1176,10 @@ def _find_db_for_entity(
         except Exception:
             continue
 
-    return default_db
+    raise HTTPException(
+        status_code=404,
+        detail=f"{col} '{entity_id}' not found",
+    )
 
 
 def _find_db_for_route(

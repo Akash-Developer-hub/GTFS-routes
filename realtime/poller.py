@@ -20,6 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import httpx
 from google.transit import gtfs_realtime_pb2
@@ -634,6 +635,11 @@ class RealtimePoller:
         self.lock_ttl = int(os.environ.get("REALTIME_LOCK_TTL_SECONDS", "45"))
         max_concurrent = int(os.environ.get("REALTIME_MAX_CONCURRENT_FETCHES", "1"))
         self._semaphore = asyncio.Semaphore(max_concurrent)
+        # Minimum spacing (seconds) between consecutive requests to the same upstream host
+        # so multiple feeds sharing one host don't trip collective per-IP rate limits.
+        self.host_min_interval = float(os.environ.get("REALTIME_HOST_MIN_INTERVAL_SECONDS", "5.0"))
+        self._host_locks: Dict[str, asyncio.Lock] = {}
+        self._host_next_allowed: Dict[str, float] = {}
         self._running = False
         self._tasks: List[asyncio.Task] = []
         self._client: Optional[httpx.AsyncClient] = None
@@ -728,89 +734,104 @@ class RealtimePoller:
         last_exc: Optional[Exception] = None
         fetch_start = time.time()
 
-        async with self._semaphore:
-            while attempt <= self.max_retries and not success:
-                attempt += 1
-                try:
-                    # Download & parse completely off the event loop in a dedicated worker thread
-                    status_code, resp_headers, entities, inc = await asyncio.to_thread(
-                        _download_and_parse_worker, cfg.url, headers, cfg.name, self.timeout
-                    )
-                    meta.http_status = status_code
+        host = (urlparse(cfg.url).hostname or cfg.name).lower()
+        host_lock = self._host_locks.setdefault(host, asyncio.Lock())
 
-                    # Store/refresh conditional caching headers (case-insensitive)
-                    lowered_resp = {k.lower(): v for k, v in resp_headers.items()}
-                    if "etag" in lowered_resp:
-                        cfg.etag = lowered_resp["etag"]
-                    if "last-modified" in lowered_resp:
-                        cfg.last_modified = lowered_resp["last-modified"]
+        async with host_lock:
+            wait_s = self._host_next_allowed.get(host, 0.0) - time.monotonic()
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
 
-                    if status_code == 304:
-                        # Not modified: retain cached snapshot and reset errors
-                        log.debug("Feed %s not modified (304)", cfg.name)
+            async with self._semaphore:
+                while attempt <= self.max_retries and not success:
+                    attempt += 1
+                    try:
+                        # Download & parse completely off the event loop in a dedicated worker thread
+                        status_code, resp_headers, entities, inc = await asyncio.to_thread(
+                            _download_and_parse_worker, cfg.url, headers, cfg.name, self.timeout
+                        )
+                        self._host_next_allowed[host] = time.monotonic() + self.host_min_interval
+                        meta.http_status = status_code
+
+                        # Store/refresh conditional caching headers (case-insensitive)
+                        lowered_resp = {k.lower(): v for k, v in resp_headers.items()}
+                        if "etag" in lowered_resp:
+                            cfg.etag = lowered_resp["etag"]
+                        if "last-modified" in lowered_resp:
+                            cfg.last_modified = lowered_resp["last-modified"]
+
+                        if status_code == 304:
+                            # Not modified: retain cached snapshot and reset errors
+                            log.debug("Feed %s not modified (304)", cfg.name)
+                            cfg._consecutive_429 = 0
+                            meta.error_count = 0
+                            meta.last_error = None
+                            meta.last_success = now_iso
+                            meta.health_state = HealthState.HEALTHY
+                            meta.cache_age_seconds = 0.0
+                            meta.fetch_duration_ms = round((time.time() - fetch_start) * 1000, 1)
+                            await self.cache.update_snapshot(cfg.name, [], meta, is_differential=True)
+                            return
+
+                        if status_code == 429:
+                            # Rate limited by upstream server: apply exponential backoff
+                            consecutive = getattr(cfg, "_consecutive_429", 0) + 1
+                            cfg._consecutive_429 = consecutive
+                            base_backoff = 60
+                            if "Retry-After" in resp_headers:
+                                try:
+                                    base_backoff = max(30, int(resp_headers["Retry-After"]))
+                                except ValueError:
+                                    pass
+                            # Escalating backoff: 60s -> 180s (3m) -> 360s (6m) -> 600s (10m)
+                            multiplier = 1 if consecutive == 1 else (3 if consecutive == 2 else (6 if consecutive == 3 else 10))
+                            retry_after = base_backoff * multiplier
+                            # Share the 429 cooldown across all feeds on this same host
+                            self._host_next_allowed[host] = max(
+                                self._host_next_allowed.get(host, 0.0),
+                                time.monotonic() + retry_after,
+                            )
+                            log.warning(
+                                "Feed %s rate-limited (HTTP 429) by upstream server [incident #%d]. Retaining cached data and backing off for %ds.",
+                                cfg.name,
+                                consecutive,
+                                retry_after,
+                            )
+                            meta.http_status = 429
+                            meta.last_error = f"429 Too Many Requests (upstream rate-limit #{consecutive}, backing off {retry_after}s)"
+                            meta.error_count += 1
+                            meta.health_state = HealthState.DEGRADED
+                            await self.cache.update_snapshot(cfg.name, [], meta, is_differential=True)
+                            cfg.interval_override = retry_after
+                            return
+
+                        # On successful fetch (200), reset the consecutive 429 incident counter
                         cfg._consecutive_429 = 0
+
+                        # Update metadata
+                        meta.incrementality = inc
+                        meta.last_success = now_iso
                         meta.error_count = 0
                         meta.last_error = None
-                        meta.last_success = now_iso
                         meta.health_state = HealthState.HEALTHY
                         meta.cache_age_seconds = 0.0
                         meta.fetch_duration_ms = round((time.time() - fetch_start) * 1000, 1)
-                        await self.cache.update_snapshot(cfg.name, [], meta, is_differential=True)
-                        return
 
-                    if status_code == 429:
-                        # Rate limited by upstream server: apply exponential backoff
-                        consecutive = getattr(cfg, "_consecutive_429", 0) + 1
-                        cfg._consecutive_429 = consecutive
-                        base_backoff = 60
-                        if "Retry-After" in resp_headers:
-                            try:
-                                base_backoff = max(30, int(resp_headers["Retry-After"]))
-                            except ValueError:
-                                pass
-                        # Escalating backoff: 60s -> 180s (3m) -> 360s (6m) -> 600s (10m)
-                        multiplier = 1 if consecutive == 1 else (3 if consecutive == 2 else (6 if consecutive == 3 else 10))
-                        retry_after = base_backoff * multiplier
-                        log.warning(
-                            "Feed %s rate-limited (HTTP 429) by upstream server [incident #%d]. Retaining cached data and backing off for %ds.",
+                        is_diff = (inc == "DIFFERENTIAL")
+                        await self.cache.update_snapshot(cfg.name, entities, meta, is_differential=is_diff)
+                        log.info(
+                            "Fetched feed %-17s: %5d entities [%s] in %4.0f ms",
                             cfg.name,
-                            consecutive,
-                            retry_after,
+                            len(entities),
+                            inc,
+                            meta.fetch_duration_ms,
                         )
-                        meta.http_status = 429
-                        meta.last_error = f"429 Too Many Requests (upstream rate-limit #{consecutive}, backing off {retry_after}s)"
-                        meta.error_count += 1
-                        meta.health_state = HealthState.DEGRADED
-                        await self.cache.update_snapshot(cfg.name, [], meta, is_differential=True)
-                        cfg.interval_override = retry_after
-                        return
+                        success = True
 
-                    # On successful fetch (200), reset the consecutive 429 incident counter
-                    cfg._consecutive_429 = 0
-
-                    # Update metadata
-                    meta.incrementality = inc
-                    meta.last_success = now_iso
-                    meta.error_count = 0
-                    meta.last_error = None
-                    meta.health_state = HealthState.HEALTHY
-                    meta.cache_age_seconds = 0.0
-                    meta.fetch_duration_ms = round((time.time() - fetch_start) * 1000, 1)
-
-                    is_diff = (inc == "DIFFERENTIAL")
-                    await self.cache.update_snapshot(cfg.name, entities, meta, is_differential=is_diff)
-                    log.info(
-                        "Fetched feed %-17s: %5d entities [%s] in %4.0f ms",
-                        cfg.name,
-                        len(entities),
-                        inc,
-                        meta.fetch_duration_ms,
-                    )
-                    success = True
-
-                except Exception as exc:
-                    last_exc = exc
-                    await asyncio.sleep(0.5 * attempt)
+                    except Exception as exc:
+                        self._host_next_allowed[host] = time.monotonic() + self.host_min_interval
+                        last_exc = exc
+                        await asyncio.sleep(0.5 * attempt)
 
         if not success:
             meta.error_count += 1
