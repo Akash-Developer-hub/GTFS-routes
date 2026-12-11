@@ -6469,7 +6469,7 @@ def route_stop_next_departures(
     if departures:
         trip_ids = list({d["trip_id"] for d in departures})
         placeholders2 = ",".join("?" * len(trip_ids))
-        with _db(mode) as conn2:
+        with _open_db(db_path) as conn2:
             terminal_rows = conn2.execute(
                 f"""
                 SELECT

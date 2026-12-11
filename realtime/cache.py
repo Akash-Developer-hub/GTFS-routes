@@ -203,7 +203,7 @@ class MemoryCacheStore(CacheStore):
     def _get_metadata_locked(self, feed_name: str) -> FeedMetadata:
         meta = self._metadata.get(feed_name)
         if not meta:
-            return FeedMetadata(feed_type=feed_name, health_state=HealthState.UNAVAILABLE)
+            return FeedMetadata(feed_id=feed_name, feed_type=feed_name, health_state=HealthState.UNAVAILABLE)
         if meta.last_success:
             try:
                 last_dt = datetime.fromisoformat(meta.last_success)
@@ -523,7 +523,7 @@ class RedisCacheStore(CacheStore):
     async def get_metadata(self, feed_name: str) -> FeedMetadata:
         raw = await self._r.get(f"{self._prefix}{feed_name}:meta")
         if not raw:
-            return FeedMetadata(feed_type=feed_name, health_state=HealthState.UNAVAILABLE)
+            return FeedMetadata(feed_id=feed_name, feed_type=feed_name, health_state=HealthState.UNAVAILABLE)
         try:
             meta = FeedMetadata.parse_raw(raw)
             if meta.last_success:
@@ -535,7 +535,7 @@ class RedisCacheStore(CacheStore):
                 )
             return meta
         except Exception:
-            return FeedMetadata(feed_type=feed_name, health_state=HealthState.UNAVAILABLE)
+            return FeedMetadata(feed_id=feed_name, feed_type=feed_name, health_state=HealthState.UNAVAILABLE)
 
     async def get_all_entities(
         self,

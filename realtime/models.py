@@ -49,7 +49,7 @@ class OccupancyStatus(str, Enum):
 
 
 class FeedMetadata(BaseModel):
-    feed_id: str = "netherland"
+    feed_id: str = ""
     feed_type: str
     fetched_at: Optional[str] = None
     cache_age_seconds: float = 0.0
