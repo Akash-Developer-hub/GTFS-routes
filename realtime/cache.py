@@ -33,11 +33,11 @@ from .models import (
 
 log = logging.getLogger("gtfs_realtime.cache")
 
-_FEED_PREFIX_RE = re.compile(r"^f\d+_")
+_FEED_PREFIX_RE = re.compile(r"^(?:f\d+|mdb-\d+)_")
 
 
 def _strip_feed_prefix(val: str) -> Optional[str]:
-    """Strip merged-feed static GTFS prefix (e.g. 'f28_396' -> '396'), or None if unprefixed."""
+    """Strip merged-feed static GTFS prefix (e.g. 'f28_396' -> '396', 'mdb-205_51405' -> '51405'), or None if unprefixed."""
     m = _FEED_PREFIX_RE.match(val)
     return val[m.end():] if m else None
 
