@@ -284,6 +284,53 @@ def _find_region_image(db_path: Path, reg_id: str = "", name: str = "") -> tuple
 
     return None, None
 
+
+def _find_sub_region_image(reg_id: str, sub_region_id: str, name: str = "") -> tuple[Optional[str], Optional[str]]:
+    """
+    Search for a flag/image file specifically for a sub-region under its region folder:
+      1. static/flags/<reg_slug>/<sub_slug>.<ext>
+      2. static/images/<reg_slug>/<sub_slug>.<ext>
+      3. static/sub_regions/<reg_slug>/<sub_slug>.<ext>
+    Never falls back to the parent region's flag; returns (None, None) if not present.
+    """
+    if not reg_id or not (sub_region_id or name):
+        return None, None
+    reg_slugs = []
+    for rs in (reg_id.lower(), reg_id.lower().replace("-gtfs", ""), reg_id.lower().replace("_", "-")):
+        if rs and rs not in reg_slugs:
+            reg_slugs.append(rs)
+
+    sub_slugs = []
+    raw_candidates = [
+        sub_region_id.lower() if sub_region_id else "",
+        sub_region_id.lower().replace("_", "-") if sub_region_id else "",
+        sub_region_id.lower().replace("-", "_") if sub_region_id else "",
+        name.lower().replace(" ", "_") if name else "",
+        name.lower().replace(" ", "-") if name else "",
+        name.lower().replace(" ", "") if name else "",
+    ]
+    for s in raw_candidates:
+        if s and s not in sub_slugs:
+            sub_slugs.append(s)
+
+    subdirs = ["flags", "images", "sub_regions"]
+    extensions = [".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"]
+
+    for sub in subdirs:
+        for rslug in reg_slugs:
+            folder = STATIC_DIR / sub / rslug
+            if not folder.is_dir():
+                continue
+            for sslug in sub_slugs:
+                for ext in extensions:
+                    candidate = folder / f"{sslug}{ext}"
+                    if candidate.is_file():
+                        rel_path = str(candidate.relative_to(Path(__file__).parent)).replace("\\", "/")
+                        url_path = f"/static/{sub}/{rslug}/{sslug}{ext}"
+                        return rel_path, url_path
+
+    return None, None
+
 # Shared lang Query parameter – must be defined before any endpoint uses it.
 _LANG_QUERY = Query(
     default=None,
@@ -678,6 +725,208 @@ def _ensure_sqlite_search_indexes(db_path: Path, size_bytes: int = 0) -> None:
         pass
 
 
+def _load_sub_regions(
+    conn: sqlite3.Connection,
+    tables: Optional[set[str]] = None,
+    reg_id: str = "",
+) -> list[dict]:
+    """
+    Read the optional `sub_regions` table if present in *conn*.
+    Supports both:
+      - `us.sqlite` schema: `sub_regions(sub_region_id, sub_region_name, route_count)` + `sub_region_routes(sub_region_id, route_id)`
+      - `gtfs_builder.py` schema: `sub_regions(sub_region_id, name, routes_count, ...)` + `sub_region_agencies`
+    Returns [] on existing/legacy SQLite databases that do not have the table.
+    """
+    if tables is None:
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+    if "sub_regions" not in tables:
+        return []
+    sub_regions: list[dict] = []
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(sub_regions)").fetchall()}
+        if "sub_region_name" in cols:
+            # us.sqlite schema: sub_regions(sub_region_id, sub_region_name, route_count)
+            modes_by_sr: dict[str, set[str]] = {}
+            rtypes_by_sr: dict[str, set[int]] = {}
+            if "sub_region_routes" in tables and "routes" in tables:
+                for sr_id, rtype in conn.execute(
+                    """
+                    SELECT DISTINCT srr.sub_region_id, r.route_type
+                    FROM sub_region_routes srr
+                    JOIN routes r ON r.route_id = srr.route_id
+                    WHERE r.route_type IS NOT NULL
+                    """
+                ).fetchall():
+                    try:
+                        rt_int = int(rtype)
+                        rtypes_by_sr.setdefault(str(sr_id), set()).add(rt_int)
+                        modes_by_sr.setdefault(str(sr_id), set()).add(_route_type_to_mode(rt_int))
+                    except (TypeError, ValueError):
+                        pass
+
+            count_col = "route_count" if "route_count" in cols else ("routes_count" if "routes_count" in cols else "0")
+            rows = conn.execute(
+                f"""
+                SELECT sub_region_id, sub_region_name, {count_col} AS route_count
+                FROM sub_regions
+                ORDER BY sub_region_name COLLATE NOCASE
+                """
+            ).fetchall()
+            for r in rows:
+                sr_id = str(r["sub_region_id"])
+                sr_name = str(r["sub_region_name"])
+                rc = int(r["route_count"] or 0)
+                sr_img_path, sr_img_url = _find_sub_region_image(reg_id, sr_id, sr_name)
+                sub_regions.append({
+                    "id": sr_id,
+                    "name": sr_name,
+                    "route_count": rc,
+                    "image_path": sr_img_path,
+                    "image_url": sr_img_url,
+                    "transit_modes": sorted(modes_by_sr.get(sr_id, set())),
+                    "route_types": sorted(rtypes_by_sr.get(sr_id, set())),
+                    "stats": {
+                        "routes": rc,
+                    },
+                })
+        else:
+            # gtfs_builder.py extended schema
+            rows = conn.execute(
+                """
+                SELECT sub_region_id, name, feed_names, agency_ids, transit_modes, route_types,
+                       routes_count, stops_count, trips_count, agencies_count,
+                       min_lat, max_lat, min_lon, max_lon
+                FROM sub_regions
+                ORDER BY name COLLATE NOCASE
+                """
+            ).fetchall()
+            for r in rows:
+                def _jlist(val: Any) -> list:
+                    if not val:
+                        return []
+                    try:
+                        parsed = json.loads(val)
+                        return parsed if isinstance(parsed, list) else []
+                    except Exception:
+                        return []
+
+                sr_bbox = (
+                    {
+                        "min_lat": r["min_lat"],
+                        "max_lat": r["max_lat"],
+                        "min_lon": r["min_lon"],
+                        "max_lon": r["max_lon"],
+                    }
+                    if r["min_lat"] is not None
+                    else None
+                )
+                rc = int(r["routes_count"] or 0)
+                sr_img_path, sr_img_url = _find_sub_region_image(reg_id, str(r["sub_region_id"]), str(r["name"]))
+                sub_regions.append({
+                    "id": r["sub_region_id"],
+                    "name": r["name"],
+                    "route_count": rc,
+                    "image_path": sr_img_path,
+                    "image_url": sr_img_url,
+                    "feed_names": _jlist(r["feed_names"]),
+                    "agency_ids": _jlist(r["agency_ids"]),
+                    "transit_modes": _jlist(r["transit_modes"]),
+                    "route_types": _jlist(r["route_types"]),
+                    "stats": {
+                        "routes": rc,
+                        "stops": int(r["stops_count"] or 0),
+                        "trips": int(r["trips_count"] or 0),
+                        "agencies": int(r["agencies_count"] or 0),
+                    },
+                    "bbox": sr_bbox,
+                })
+    except Exception:
+        return []
+    return sub_regions
+
+
+def _resolve_sub_region_filter(
+    conn: sqlite3.Connection,
+    sub_region: Optional[str],
+) -> Optional[tuple[str, list[str]]]:
+    """
+    Resolve a `sub_region` filter (id, name, or comma-separated list of ids/names)
+    against *conn*.
+
+    Returns:
+      - None if *sub_region* is empty/not provided (no filtering).
+      - ("sub_region_routes", [sub_region_id, ...]) when `sub_region_routes` exists (us.sqlite).
+      - ("agency_ids", [agency_id, ...]) when `sub_region_agencies` / legacy fallback is used.
+      - ("empty", []) when *sub_region* was specified but matched nothing.
+    """
+    if not sub_region or not str(sub_region).strip():
+        return None
+    tokens = [t.strip().lower() for t in str(sub_region).split(",") if t.strip()]
+    if not tokens:
+        return None
+
+    tables = {
+        r[0]
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "sub_regions" in tables:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(sub_regions)").fetchall()}
+        name_col = "sub_region_name" if "sub_region_name" in cols else "name"
+        matched_sr_ids: list[str] = []
+        for r in conn.execute(f"SELECT sub_region_id, {name_col} FROM sub_regions").fetchall():
+            sr_id = str(r[0] or "")
+            sr_name = str(r[1] or "")
+            if sr_id.lower() in tokens or sr_name.lower() in tokens:
+                matched_sr_ids.append(sr_id)
+        if not matched_sr_ids:
+            return ("empty", [])
+        if "sub_region_routes" in tables:
+            return ("sub_region_routes", matched_sr_ids)
+        if "sub_region_agencies" in tables:
+            ph = ",".join("?" * len(matched_sr_ids))
+            ag_rows = conn.execute(
+                f"SELECT DISTINCT agency_id FROM sub_region_agencies WHERE sub_region_id IN ({ph})",
+                matched_sr_ids,
+            ).fetchall()
+            ag_ids = [str(r[0]) for r in ag_rows if r[0]]
+            return ("agency_ids", ag_ids) if ag_ids else ("empty", [])
+        if "agency_ids" in cols:
+            ph = ",".join("?" * len(matched_sr_ids))
+            ag_ids = []
+            for r in conn.execute(
+                f"SELECT agency_ids FROM sub_regions WHERE sub_region_id IN ({ph})",
+                matched_sr_ids,
+            ).fetchall():
+                try:
+                    ag_ids.extend(json.loads(r[0] or "[]"))
+                except Exception:
+                    pass
+            ag_ids = sorted(set(ag_ids))
+            return ("agency_ids", ag_ids) if ag_ids else ("empty", [])
+        return ("empty", [])
+
+    # Fallback for legacy DBs without `sub_regions`: match agency_id prefix or feed column
+    if "agency" not in tables:
+        return ("empty", [])
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(agency)").fetchall()}
+    if "feed" in cols:
+        ag_rows = conn.execute("SELECT agency_id, agency_name, COALESCE(feed, '') FROM agency").fetchall()
+    else:
+        ag_rows = [(r[0], r[1], "") for r in conn.execute("SELECT agency_id, agency_name FROM agency").fetchall()]
+    matched: list[str] = []
+    for ag_id, ag_name, feed_val in ag_rows:
+        aid = str(ag_id or "")
+        aname = str(ag_name or "").lower()
+        fval = str(feed_val or "").lower()
+        pfx = aid.split("_", 1)[0].lower() if "_" in aid else aid.lower()
+        if aid.lower() in tokens or pfx in tokens or fval in tokens or aname in tokens:
+            matched.append(aid)
+    return ("agency_ids", matched) if matched else ("empty", [])
+
+
 def _inspect_database(db_path: Path, force_refresh: bool = False) -> dict:
     """
     Dynamically inspect an SQLite GTFS database and extract metadata, bounds, and stats.
@@ -703,9 +952,18 @@ def _inspect_database(db_path: Path, force_refresh: bool = False) -> dict:
                     ).fetchone()
                     if row and row[0]:
                         info = json.loads(row[0])
-                        img_path, img_url = _find_region_image(db_path, reg_id=info.get("id", ""), name=info.get("name", ""))
+                        info.setdefault("sub_regions", [])
+                        reg_id_cached = info.get("id", "")
+                        img_path, img_url = _find_region_image(db_path, reg_id=reg_id_cached, name=info.get("name", ""))
                         info["image_path"] = img_path
                         info["image_url"] = img_url
+                        for sr in info.get("sub_regions") or []:
+                            if isinstance(sr, dict):
+                                sr_img_path, sr_img_url = _find_sub_region_image(
+                                    reg_id_cached, str(sr.get("id", "")), str(sr.get("name", ""))
+                                )
+                                sr["image_path"] = sr_img_path
+                                sr["image_url"] = sr_img_url
                         _REGION_CACHE[cache_key] = info
                         return info
                 finally:
@@ -718,6 +976,7 @@ def _inspect_database(db_path: Path, force_refresh: bool = False) -> dict:
     aliases = list({db_path.stem, db_path.name, db_path.stem.lower(), db_path.stem.replace("-gtfs", "")})
 
     agencies: list[dict] = []
+    sub_regions: list[dict] = []
     timezone: Optional[str] = None
     feed_info: Optional[dict] = None
     stats: dict = {}
@@ -783,6 +1042,7 @@ def _inspect_database(db_path: Path, force_refresh: bool = False) -> dict:
         if "trips" in tables:
             stats["trips"] = cur.execute("SELECT COUNT(*) FROM trips").fetchone()[0]
         stats["agencies"] = len(agencies)
+        sub_regions = _load_sub_regions(conn, tables=tables, reg_id=reg_id)
     except Exception as exc:
         stats["error"] = str(exc)
     finally:
@@ -819,6 +1079,7 @@ def _inspect_database(db_path: Path, force_refresh: bool = False) -> dict:
         "stats": stats,
         "feed_info": feed_info,
         "agencies": agencies,
+        "sub_regions": sub_regions,
         "aliases": aliases,
     }
     if not stats.get("error"):
@@ -1559,6 +1820,7 @@ def list_regions_simple():
             "database": r["database"],
             "transit_modes": r.get("transit_modes", []),
             "image_url": r.get("image_url"),
+            "sub_regions": r.get("sub_regions", []),
         }
         for r in regions
     ]
@@ -1581,25 +1843,79 @@ def list_regions(refresh: bool = Query(default=False, description="Force refresh
     }
 
 
+@app.get("/api/{region}/sub-regions")
+@app.get("/api/{region}/subregions")
+def list_region_sub_regions(region: str):
+    """List sub-regions available in the specified region/database (empty list if none)."""
+    db_path, reg_info = _resolve_region_db(region)
+    resolved_reg_id = reg_info.get("id", region)
+    with _open_db(db_path) as conn:
+        srs = _load_sub_regions(conn, reg_id=resolved_reg_id)
+    return {
+        "region": resolved_reg_id,
+        "total": len(srs),
+        "sub_regions": srs,
+    }
+
+
 @app.get("/api/{region}/agency")
 @app.get("/api/{region}/agencies")
 def region_agencies(
     region: str,
     agency_id: Optional[str] = Query(default=None, description="Optional agency_id to filter"),
+    sub_region: Optional[str] = Query(default=None, description="Optional sub-region id/name to filter feeds"),
+    sub_region_id: Optional[str] = Query(default=None, description="Alias for sub_region"),
+    subRegion: Optional[str] = Query(default=None, description="Alias for sub_region (camelCase)"),
+    subRegionId: Optional[str] = Query(default=None, description="Alias for sub_region (camelCase)"),
     include_counts: bool = Query(default=True, description="Whether to include route and stop counts per agency"),
     lang: Optional[str] = _LANG_QUERY,
 ):
     """List agencies for the specified region or SQLite database."""
     if hasattr(agency_id, "default"):
         agency_id = None
+    if hasattr(sub_region, "default"):
+        sub_region = None
+    if hasattr(sub_region_id, "default"):
+        sub_region_id = None
+    if hasattr(subRegion, "default"):
+        subRegion = None
+    if hasattr(subRegionId, "default"):
+        subRegionId = None
     if hasattr(include_counts, "default"):
         include_counts = True
     if hasattr(lang, "default"):
         lang = None
 
+    selected_sub_region = subRegionId or subRegion or sub_region_id or sub_region
+
     db_path, reg_info = _resolve_region_db(region)
     with _open_db(db_path) as conn:
         rows = _agency_rows(conn, agency_id=agency_id)
+        if selected_sub_region and str(selected_sub_region).strip():
+            sr_filter = _resolve_sub_region_filter(conn, selected_sub_region)
+            if sr_filter is not None:
+                kind, vals = sr_filter
+                if kind == "empty":
+                    rows = []
+                elif kind == "agency_ids":
+                    allowed_ag = set(vals)
+                    rows = [r for r in rows if str(r["agency_id"]) in allowed_ag]
+                elif kind == "sub_region_routes":
+                    ph = ",".join("?" * len(vals))
+                    allowed_ag = {
+                        str(r[0])
+                        for r in conn.execute(
+                            f"""
+                            SELECT DISTINCT r.agency_id
+                            FROM sub_region_routes srr
+                            JOIN routes r ON r.route_id = srr.route_id
+                            WHERE srr.sub_region_id IN ({ph})
+                            """,
+                            vals,
+                        ).fetchall()
+                        if r[0]
+                    }
+                    rows = [r for r in rows if str(r["agency_id"]) in allowed_ag]
         if agency_id is not None and not rows:
             raise HTTPException(
                 status_code=404,
@@ -2861,6 +3177,10 @@ def agencies(
     region: Optional[str] = Query(default=None, description="Optional region / database override"),
     region_id: Optional[str] = Query(default=None, description="Alias for region identifier"),
     regionId: Optional[str] = Query(default=None, description="Alias for region identifier (camelCase)"),
+    sub_region: Optional[str] = Query(default=None, description="Optional sub-region id/name to filter feeds"),
+    sub_region_id: Optional[str] = Query(default=None, description="Alias for sub_region"),
+    subRegion: Optional[str] = Query(default=None, description="Alias for sub_region (camelCase)"),
+    subRegionId: Optional[str] = Query(default=None, description="Alias for sub_region (camelCase)"),
     mode: str = Query(
         default=DEFAULT_MODE,
         description="Which service to query: 'transit' (bus), 'ferry' "
@@ -2870,7 +3190,13 @@ def agencies(
 ):
     """List every agency in the database for *mode*, with route/stop counts."""
     target_region = regionId or region_id or region
-    result = region_agencies(target_region, include_counts=True, lang=lang or "en")
+    selected_sub_region = subRegionId or subRegion or sub_region_id or sub_region
+    result = region_agencies(
+        target_region,
+        sub_region=selected_sub_region,
+        include_counts=True,
+        lang=lang or "en",
+    )
     return {"total": len(result), "mode": mode, "agencies": result}
 
 
@@ -3057,6 +3383,10 @@ def gtfs_stops(
     region: Optional[str] = Query(default=None, description="Optional region / database override"),
     region_id: Optional[str] = Query(default=None, description="Alias for region identifier"),
     regionId: Optional[str] = Query(default=None, description="Alias for region identifier (camelCase)"),
+    sub_region: Optional[str] = Query(default=None, description="Optional sub-region id/name to filter feeds"),
+    sub_region_id: Optional[str] = Query(default=None, description="Alias for sub_region"),
+    subRegion: Optional[str] = Query(default=None, description="Alias for sub_region (camelCase)"),
+    subRegionId: Optional[str] = Query(default=None, description="Alias for sub_region (camelCase)"),
     mode: str = Query(
         default=DEFAULT_MODE,
         description="Which service to query: 'transit' (bus), 'ferry' "
@@ -3065,8 +3395,90 @@ def gtfs_stops(
     ),
 ):
     target_region = regionId or region_id or region
+    selected_sub_region = subRegionId or subRegion or sub_region_id or sub_region
     with _db_or_region(region=target_region, mode=mode) as conn:
-        if agency_id and agency_id.strip():
+        sr_filter = _resolve_sub_region_filter(conn, selected_sub_region)
+        has_stop_routes = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_routes'"
+        ).fetchone() is not None
+        if sr_filter is not None:
+            kind, vals = sr_filter
+            if kind == "empty":
+                return []
+            ph = ",".join("?" * len(vals))
+            ag_clause = " AND r.agency_id = ?" if (agency_id and agency_id.strip()) else ""
+            ag_params = [agency_id.strip()] if (agency_id and agency_id.strip()) else []
+            if kind == "sub_region_routes":
+                if has_stop_routes:
+                    rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT s.stop_id, s.stop_code, s.stop_name,
+                               CAST(s.stop_lat AS REAL) AS lat,
+                               CAST(s.stop_lon AS REAL) AS lon,
+                               s.zone_id, s.platform_code
+                        FROM sub_region_routes srr
+                        JOIN routes      r  ON r.route_id = srr.route_id
+                        JOIN stop_routes sr ON sr.route_id = r.route_id
+                        JOIN stops       s  ON s.stop_id = sr.stop_id
+                        WHERE srr.sub_region_id IN ({ph}){ag_clause}
+                        ORDER BY s.stop_name
+                        """,
+                        [*vals, *ag_params],
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT s.stop_id, s.stop_code, s.stop_name,
+                               CAST(s.stop_lat AS REAL) AS lat,
+                               CAST(s.stop_lon AS REAL) AS lon,
+                               s.zone_id, s.platform_code
+                        FROM sub_region_routes srr
+                        JOIN routes     r  ON r.route_id = srr.route_id
+                        JOIN trips      t  ON t.route_id = r.route_id
+                        JOIN stop_times st ON st.trip_id = t.trip_id
+                        JOIN stops      s  ON s.stop_id = st.stop_id
+                        WHERE srr.sub_region_id IN ({ph}){ag_clause}
+                        ORDER BY s.stop_name
+                        """,
+                        [*vals, *ag_params],
+                    ).fetchall()
+            else:
+                if agency_id and agency_id.strip() and agency_id.strip() not in vals:
+                    return []
+                target_ags = [agency_id.strip()] if (agency_id and agency_id.strip()) else vals
+                ph_ag = ",".join("?" * len(target_ags))
+                if has_stop_routes:
+                    rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT s.stop_id, s.stop_code, s.stop_name,
+                               CAST(s.stop_lat AS REAL) AS lat,
+                               CAST(s.stop_lon AS REAL) AS lon,
+                               s.zone_id, s.platform_code
+                        FROM stops s
+                        JOIN stop_routes sr ON sr.stop_id = s.stop_id
+                        JOIN routes      r  ON sr.route_id = r.route_id
+                        WHERE r.agency_id IN ({ph_ag})
+                        ORDER BY s.stop_name
+                        """,
+                        target_ags,
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT s.stop_id, s.stop_code, s.stop_name,
+                               CAST(s.stop_lat AS REAL) AS lat,
+                               CAST(s.stop_lon AS REAL) AS lon,
+                               s.zone_id, s.platform_code
+                        FROM stops s
+                        JOIN stop_times st ON st.stop_id = s.stop_id
+                        JOIN trips      t  ON st.trip_id = t.trip_id
+                        JOIN routes     r  ON t.route_id = r.route_id
+                        WHERE r.agency_id IN ({ph_ag})
+                        ORDER BY s.stop_name
+                        """,
+                        target_ags,
+                    ).fetchall()
+        elif agency_id and agency_id.strip():
             rows = conn.execute(
                 """
                 SELECT DISTINCT s.stop_id, s.stop_code, s.stop_name,
@@ -3499,6 +3911,22 @@ def all_routes(
         default=None,
         description="Alias for region identifier (camelCase).",
     ),
+    sub_region: Optional[str] = Query(
+        default=None,
+        description="Optional sub-region id or name (or comma-separated list) within the region to show only routes in that sub-region.",
+    ),
+    sub_region_id: Optional[str] = Query(
+        default=None,
+        description="Alias for sub_region.",
+    ),
+    subRegion: Optional[str] = Query(
+        default=None,
+        description="Alias for sub_region (camelCase).",
+    ),
+    subRegionId: Optional[str] = Query(
+        default=None,
+        description="Alias for sub_region (camelCase).",
+    ),
     transit_mode: Optional[str] = Query(
         default=None,
         description="Filter routes by transit mode: 'metro'/'subway', 'tram', 'rail'/'train', 'bus', 'ferry', etc.",
@@ -3616,12 +4044,41 @@ def all_routes(
     else:
         db_path = DB_PATHS.get(mode) or DB_PATH
 
+    if hasattr(sub_region, "default"):
+        sub_region = None
+    if hasattr(sub_region_id, "default"):
+        sub_region_id = None
+    if hasattr(subRegion, "default"):
+        subRegion = None
+    if hasattr(subRegionId, "default"):
+        subRegionId = None
+    selected_sub_region = subRegionId or subRegion or sub_region_id or sub_region
+    selected_sub_region_str = str(selected_sub_region).strip() if selected_sub_region and str(selected_sub_region).strip() else ""
+
     with _open_db(db_path) as conn:
+        sr_filter = _resolve_sub_region_filter(conn, selected_sub_region_str) if selected_sub_region_str else None
+        if sr_filter is not None:
+            kind, vals = sr_filter
+            if kind == "empty":
+                where_clauses.append("1 = 0")
+            elif kind == "sub_region_routes":
+                ph_sr = ",".join("?" * len(vals))
+                where_clauses.append(
+                    f"EXISTS (SELECT 1 FROM sub_region_routes srr WHERE srr.route_id = r.route_id AND srr.sub_region_id IN ({ph_sr}))"
+                )
+                params.extend(vals)
+            elif kind == "agency_ids":
+                ph_sr = ",".join("?" * len(vals))
+                where_clauses.append(f"r.agency_id IN ({ph_sr})")
+                params.extend(vals)
+            where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
         can_cache_routes = not (q and q.strip())
         cache_key = (
             str(db_path.resolve()),
             target_date.isoformat(),
             agency_id or "",
+            selected_sub_region_str.lower(),
             selected_transit_mode or "",
             route_type,
             should_filter_running,
@@ -8751,10 +9208,3 @@ def routes_stops_count(
         "routes": routes_count,
         "stops": stops_count,
     }
-
-
-# ── Routes running at a given time ───────────────────────────────────────────
-
-
-
-
