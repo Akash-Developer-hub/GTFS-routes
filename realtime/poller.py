@@ -690,6 +690,7 @@ class RealtimePoller:
         # Stagger per-host so distinct hosts start within the first ~3s instead of
         # waiting linearly across all feeds (e.g. 73 * 3.5s = 4+ min).
         self._tasks.append(asyncio.create_task(self._leader_supervision_loop()))
+        self._tasks.append(asyncio.create_task(self._summary_loop(feed_configs)))
         host_order: Dict[str, int] = {}
         host_counts: Dict[str, int] = {}
         for cfg in feed_configs:
@@ -723,6 +724,23 @@ class RealtimePoller:
             except Exception as exc:
                 log.warning("Leader lock exception: %s", exc)
             await asyncio.sleep(15)
+
+    async def _summary_loop(self, feed_configs: List[FeedConfig]) -> None:
+        """Log total cached trip updates / vehicle positions / alerts every REALTIME_SUMMARY_INTERVAL s (default 30)."""
+        interval = max(5, int(os.environ.get("REALTIME_SUMMARY_INTERVAL", "30")))
+        type_by_name = {c.name: c.feed_type for c in feed_configs}
+        while self._running:
+            await asyncio.sleep(interval)
+            try:
+                totals = {"trip_updates": 0, "vehicle_positions": 0, "alerts": 0}
+                for name in await self.cache.get_feed_names():
+                    ftype = type_by_name.get(name)
+                    if ftype in totals:
+                        totals[ftype] += (await self.cache.get_metadata(name)).entity_count
+                log.info("RT cache: %d trip updates, %d vehicle positions, %d alerts",
+                         totals["trip_updates"], totals["vehicle_positions"], totals["alerts"])
+            except Exception as exc:
+                log.warning("RT summary failed: %s", exc)
 
     async def _is_leader(self) -> bool:
         return await self.cache.renew_leader_lock("gtfs_rt_leader", self.worker_id, ttl=self.lock_ttl)
@@ -794,7 +812,8 @@ class RealtimePoller:
 
                 if status_code == 304:
                     # Not modified: retain cached snapshot and reset errors
-                    log.debug("Feed %s not modified (304)", cfg.name)
+                    cached = (await self.cache.get_metadata(cfg.name)).entity_count
+                    log.debug("Feed %-17s: not modified (304), %d entities in cache", cfg.name, cached)
                     cfg._consecutive_429 = 0
                     meta.error_count = 0
                     meta.last_error = None
@@ -858,10 +877,12 @@ class RealtimePoller:
                     is_diff = (inc == "DIFFERENTIAL")
                     await self.cache.update_snapshot(cfg.name, entities, meta, is_differential=is_diff)
 
-                log.info(
-                    "Fetched feed %-17s: %5d entities [%s] in %4.0f ms",
+                log.debug(
+                    "Fetched feed %-17s: HTTP %s, %5d entities parsed, %5d in cache [%s] in %4.0f ms",
                     cfg.name,
+                    status_code,
                     len(entities),
+                    meta.entity_count,
                     inc,
                     meta.fetch_duration_ms,
                 )
@@ -870,6 +891,8 @@ class RealtimePoller:
             except Exception as exc:
                 self._host_next_allowed[host] = time.monotonic() + self.host_min_interval
                 last_exc = exc
+                log.debug("Feed %-17s: attempt %d/%d failed: %s",
+                            cfg.name, attempt, self.max_retries + 1, exc)
                 await asyncio.sleep(0.5 * attempt)
 
         if not success:

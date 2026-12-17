@@ -33,13 +33,50 @@ from .models import (
 
 log = logging.getLogger("gtfs_realtime.cache")
 
-_FEED_PREFIX_RE = re.compile(r"^(?:f\d+|mdb-\d+)_")
+_SOURCE_PREFIX_RE = re.compile(r"^([A-Za-z]+-?\d+)_")
+_FEEDS_FILE = Path(__file__).resolve().parent.parent / "realtime_feeds.json"
+_static_prefixes: Optional[Dict[str, Set[str]]] = None
 
 
-def _strip_feed_prefix(val: str) -> Optional[str]:
-    """Strip merged-feed static GTFS prefix (e.g. 'f28_396' -> '396', 'mdb-205_51405' -> '51405'), or None if unprefixed."""
-    m = _FEED_PREFIX_RE.match(val)
-    return val[m.end():] if m else None
+def _feed_prefixes() -> Dict[str, Set[str]]:
+    """RT feed name -> static ID prefixes it serves, from `static_prefix` in realtime_feeds.json."""
+    global _static_prefixes
+    if _static_prefixes is None:
+        out: Dict[str, Set[str]] = {}
+        path = Path(os.environ.get("REALTIME_FEEDS_FILE", "").strip() or _FEEDS_FILE)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for e in (data if isinstance(data, list) else data.get("feeds", [])):
+                sp = e.get("static_prefix") if isinstance(e, dict) else None
+                if sp:
+                    out[str(e.get("name"))] = {str(x) for x in (sp if isinstance(sp, list) else [sp])}
+        except Exception as exc:
+            log.warning("Could not load static_prefix map from %s: %s", path, exc)
+        _static_prefixes = out
+    return _static_prefixes
+
+
+def _split_prefix(val: str) -> Tuple[Optional[str], str]:
+    """'mdb-205_56334' -> ('mdb-205', '56334'); unprefixed -> (None, val)."""
+    m = _SOURCE_PREFIX_RE.match(val)
+    return (m.group(1), val[m.end():]) if m else (None, val)
+
+
+def _lookup_ids(val: str, feed_name: str) -> List[str]:
+    """IDs to try in *feed_name*: the exact value, plus the unprefixed one only
+    if this RT feed declares val's prefix as its `static_prefix`."""
+    prefix, raw = _split_prefix(val)
+    if prefix and prefix in _feed_prefixes().get(feed_name, ()):
+        return [val, raw]
+    return [val]
+
+
+def _first_match(index: Dict[str, Any], ids: List[str]):
+    for i in ids:
+        hit = index.get(i)
+        if hit:
+            return hit
+    return None
 
 
 class CacheStore(ABC):
@@ -299,12 +336,11 @@ class MemoryCacheStore(CacheStore):
 
     async def get_by_route(self, route_id: str) -> RouteRealtime:
         rid = str(route_id)
-        stripped_rid = _strip_feed_prefix(rid)
         res = RouteRealtime(route_id=rid)
         async with self._lock:
             for feed_name, indices in self._feed_indices.items():
                 by_r = indices[0] if indices else {}
-                eids = by_r.get(rid) or (by_r.get(stripped_rid) if stripped_rid else None)
+                eids = _first_match(by_r, _lookup_ids(rid, feed_name))
                 if not eids:
                     continue
                 feed_items = self._feeds.get(feed_name, {})
@@ -322,12 +358,11 @@ class MemoryCacheStore(CacheStore):
 
     async def get_by_trip(self, trip_id: str) -> TripRealtime:
         tid = str(trip_id)
-        stripped_tid = _strip_feed_prefix(tid)
         res = TripRealtime(trip_id=tid)
         async with self._lock:
             for feed_name, indices in self._feed_indices.items():
                 by_t = indices[1] if indices else {}
-                eids = by_t.get(tid) or (by_t.get(stripped_tid) if stripped_tid else None)
+                eids = _first_match(by_t, _lookup_ids(tid, feed_name))
                 if not eids:
                     continue
                 feed_items = self._feeds.get(feed_name, {})
@@ -343,13 +378,13 @@ class MemoryCacheStore(CacheStore):
 
     async def get_by_stop(self, stop_id: str) -> StopRealtime:
         sid = str(stop_id)
-        stripped_sid = _strip_feed_prefix(sid)
-        match_sids = {sid, stripped_sid} if stripped_sid else {sid}
         res = StopRealtime(stop_id=sid)
         async with self._lock:
             for feed_name, indices in self._feed_indices.items():
                 by_s = indices[2] if indices else {}
-                eids = by_s.get(sid) or (by_s.get(stripped_sid) if stripped_sid else None)
+                ids = _lookup_ids(sid, feed_name)
+                match_sids = set(ids)
+                eids = _first_match(by_s, ids)
                 if not eids:
                     continue
                 feed_items = self._feeds.get(feed_name, {})
@@ -551,6 +586,19 @@ class RedisCacheStore(CacheStore):
         parsed = [json.loads(v) for v in slice_vals]
         return parsed, total, meta
 
+    async def _refs_for(self, kind: str, val: str) -> Set[str]:
+        """Index refs for *val*: exact match, else the unprefixed id restricted to
+        RT feeds that declare val's prefix as their `static_prefix`."""
+        refs = await self._r.smembers(f"{self._prefix}idx:{kind}:{val}")
+        if refs:
+            return refs
+        prefix, raw = _split_prefix(val)
+        if not prefix:
+            return set()
+        stripped = await self._r.smembers(f"{self._prefix}idx:{kind}:{raw}")
+        return {r for r in stripped
+                if prefix in _feed_prefixes().get(r.partition(":")[0], ())}
+
     async def _resolve_refs(self, refs: Set[str]) -> List[Tuple[str, Dict[str, Any]]]:
         res = []
         for ref in refs:
@@ -562,11 +610,8 @@ class RedisCacheStore(CacheStore):
 
     async def get_by_route(self, route_id: str) -> RouteRealtime:
         rid = str(route_id)
-        stripped_rid = _strip_feed_prefix(rid)
         res = RouteRealtime(route_id=rid)
-        refs = await self._r.smembers(f"{self._prefix}idx:route:{rid}")
-        if not refs and stripped_rid:
-            refs = await self._r.smembers(f"{self._prefix}idx:route:{stripped_rid}")
+        refs = await self._refs_for("route", rid)
         for feed_name, item in await self._resolve_refs(refs):
             if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
                 res.trip_updates.append(TripUpdate(**item))
@@ -578,11 +623,8 @@ class RedisCacheStore(CacheStore):
 
     async def get_by_trip(self, trip_id: str) -> TripRealtime:
         tid = str(trip_id)
-        stripped_tid = _strip_feed_prefix(tid)
         res = TripRealtime(trip_id=tid)
-        refs = await self._r.smembers(f"{self._prefix}idx:trip:{tid}")
-        if not refs and stripped_tid:
-            refs = await self._r.smembers(f"{self._prefix}idx:trip:{stripped_tid}")
+        refs = await self._refs_for("trip", tid)
         for feed_name, item in await self._resolve_refs(refs):
             if (feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name) and not res.trip_update:
                 res.trip_update = TripUpdate(**item)
@@ -592,13 +634,10 @@ class RedisCacheStore(CacheStore):
 
     async def get_by_stop(self, stop_id: str) -> StopRealtime:
         sid = str(stop_id)
-        stripped_sid = _strip_feed_prefix(sid)
-        match_sids = {sid, stripped_sid} if stripped_sid else {sid}
         res = StopRealtime(stop_id=sid)
-        refs = await self._r.smembers(f"{self._prefix}idx:stop:{sid}")
-        if not refs and stripped_sid:
-            refs = await self._r.smembers(f"{self._prefix}idx:stop:{stripped_sid}")
+        refs = await self._refs_for("stop", sid)
         for feed_name, item in await self._resolve_refs(refs):
+            match_sids = set(_lookup_ids(sid, feed_name))
             if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
                 for stu in item.get("stop_time_updates", []):
                     if str(stu.get("stop_id")) in match_sids:
