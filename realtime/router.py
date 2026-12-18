@@ -54,6 +54,30 @@ async def get_realtime_status(cache: CacheStore = Depends(get_cache_store)):
 
 # ── Route, Trip, and Stop Indexed Lookups ─────────────────────────────────────
 
+async def _resolve_lookup_metadata(cache: CacheStore, feed_sources: List[Optional[str]]) -> FeedMetadata:
+    """Resolve real feed metadata from matched entities instead of hardcoded 'trip_updates'."""
+    for src in feed_sources:
+        if src:
+            meta = await cache.get_metadata(src)
+            if meta.health_state != HealthState.UNAVAILABLE or meta.last_attempt:
+                return meta
+    # Fallback when no entities matched: pick the healthiest active feed's metadata
+    best_meta: Optional[FeedMetadata] = None
+    rank = {
+        HealthState.HEALTHY: 3,
+        HealthState.STALE: 2,
+        HealthState.DEGRADED: 1,
+        HealthState.UNAVAILABLE: 0,
+    }
+    for fname in await cache.get_feed_names():
+        m = await cache.get_metadata(fname)
+        if best_meta is None or rank.get(m.health_state, 0) > rank.get(best_meta.health_state, 0):
+            best_meta = m
+            if best_meta.health_state == HealthState.HEALTHY:
+                break
+    return best_meta or FeedMetadata(feed_id="realtime", feed_type="realtime", health_state=HealthState.UNAVAILABLE)
+
+
 @realtime_router.get("/routes/{route_id}", response_model=ResponseEnvelope[RouteRealtime])
 async def get_realtime_for_route(
     route_id: str,
@@ -66,7 +90,12 @@ async def get_realtime_for_route(
     - Active service alerts affecting this route
     """
     data = await cache.get_by_route(route_id)
-    meta = await cache.get_metadata("trip_updates")
+    sources = (
+        [u.feed_source for u in data.trip_updates]
+        + [v.feed_source for v in data.vehicles]
+        + [a.feed_source for a in data.alerts]
+    )
+    meta = await _resolve_lookup_metadata(cache, sources)
     return ResponseEnvelope[RouteRealtime](
         success=True,
         feed="route_realtime",
@@ -87,7 +116,11 @@ async def get_realtime_for_trip(
     - Current vehicle position and status
     """
     data = await cache.get_by_trip(trip_id)
-    meta = await cache.get_metadata("trip_updates")
+    sources = [
+        data.trip_update.feed_source if data.trip_update else None,
+        data.vehicle.feed_source if data.vehicle else None,
+    ]
+    meta = await _resolve_lookup_metadata(cache, sources)
     return ResponseEnvelope[TripRealtime](
         success=True,
         feed="trip_realtime",
@@ -106,7 +139,11 @@ async def get_realtime_for_stop(
     Fetch upcoming realtime arrivals, departures, and alerts calling at a specific stop.
     """
     data = await cache.get_by_stop(stop_id)
-    meta = await cache.get_metadata("trip_updates")
+    sources = (
+        [u.get("feed_source") for u in data.upcoming_updates]
+        + [a.feed_source for a in data.alerts]
+    )
+    meta = await _resolve_lookup_metadata(cache, sources)
     return ResponseEnvelope[StopRealtime](
         success=True,
         feed="stop_realtime",

@@ -33,7 +33,7 @@ from .models import (
 
 log = logging.getLogger("gtfs_realtime.cache")
 
-_SOURCE_PREFIX_RE = re.compile(r"^([A-Za-z]+-?\d+)_")
+_SOURCE_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*)_")
 _FEEDS_FILE = Path(__file__).resolve().parent.parent / "realtime_feeds.json"
 _static_prefixes: Optional[Dict[str, Set[str]]] = None
 
@@ -69,6 +69,50 @@ def _lookup_ids(val: str, feed_name: str) -> List[str]:
     if prefix and prefix in _feed_prefixes().get(feed_name, ()):
         return [val, raw]
     return [val]
+
+
+def _matched_prefix(val: str, feed_name: str) -> Optional[str]:
+    """Return '<prefix>_' when *val* carries a static_prefix owned by *feed_name*, else None."""
+    prefix, _ = _split_prefix(val)
+    if prefix and prefix in _feed_prefixes().get(feed_name, ()):
+        return f"{prefix}_"
+    return None
+
+
+def _add_prefix(val: Optional[str], pref: str) -> Optional[str]:
+    if not val:
+        return val
+    s = str(val)
+    return s if s.startswith(pref) else f"{pref}{s}"
+
+
+def _apply_prefix_to_item(item: Dict[str, Any], pref: Optional[str]) -> Dict[str, Any]:
+    """Return a copy of *item* with route_id/trip_id/stop_id prefixed by *pref* to match static GTFS IDs."""
+    if not pref:
+        return item
+    out = dict(item)
+    if out.get("route_id"):
+        out["route_id"] = _add_prefix(out["route_id"], pref)
+    if out.get("trip_id"):
+        out["trip_id"] = _add_prefix(out["trip_id"], pref)
+    if out.get("stop_id"):
+        out["stop_id"] = _add_prefix(out["stop_id"], pref)
+    if out.get("stop_time_updates"):
+        out["stop_time_updates"] = [
+            {**stu, "stop_id": _add_prefix(stu.get("stop_id"), pref)} if stu.get("stop_id") else stu
+            for stu in out["stop_time_updates"]
+        ]
+    if out.get("informed_entities"):
+        out["informed_entities"] = [
+            {
+                **ie,
+                **({"route_id": _add_prefix(ie["route_id"], pref)} if ie.get("route_id") else {}),
+                **({"trip_id": _add_prefix(ie["trip_id"], pref)} if ie.get("trip_id") else {}),
+                **({"stop_id": _add_prefix(ie["stop_id"], pref)} if ie.get("stop_id") else {}),
+            }
+            for ie in out["informed_entities"]
+        ]
+    return out
 
 
 def _first_match(index: Dict[str, Any], ids: List[str]):
@@ -343,17 +387,19 @@ class MemoryCacheStore(CacheStore):
                 eids = _first_match(by_r, _lookup_ids(rid, feed_name))
                 if not eids:
                     continue
+                pref = _matched_prefix(rid, feed_name)
                 feed_items = self._feeds.get(feed_name, {})
                 for eid in eids:
                     item = feed_items.get(eid)
                     if not item:
                         continue
+                    norm = _apply_prefix_to_item(item, pref)
                     if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
-                        res.trip_updates.append(TripUpdate(**item))
+                        res.trip_updates.append(TripUpdate(**norm))
                     elif feed_name == "vehicle_positions" or "vehicle" in feed_name:
-                        res.vehicles.append(VehiclePosition(**item))
+                        res.vehicles.append(VehiclePosition(**norm))
                     elif feed_name == "alerts" or "alert" in feed_name:
-                        res.alerts.append(Alert(**item))
+                        res.alerts.append(Alert(**norm))
         return res
 
     async def get_by_trip(self, trip_id: str) -> TripRealtime:
@@ -365,15 +411,17 @@ class MemoryCacheStore(CacheStore):
                 eids = _first_match(by_t, _lookup_ids(tid, feed_name))
                 if not eids:
                     continue
+                pref = _matched_prefix(tid, feed_name)
                 feed_items = self._feeds.get(feed_name, {})
                 for eid in eids:
                     item = feed_items.get(eid)
                     if not item:
                         continue
+                    norm = _apply_prefix_to_item(item, pref)
                     if (feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name) and not res.trip_update:
-                        res.trip_update = TripUpdate(**item)
+                        res.trip_update = TripUpdate(**norm)
                     elif (feed_name == "vehicle_positions" or "vehicle" in feed_name) and not res.vehicle:
-                        res.vehicle = VehiclePosition(**item)
+                        res.vehicle = VehiclePosition(**norm)
         return res
 
     async def get_by_stop(self, stop_id: str) -> StopRealtime:
@@ -387,6 +435,7 @@ class MemoryCacheStore(CacheStore):
                 eids = _first_match(by_s, ids)
                 if not eids:
                     continue
+                pref = _matched_prefix(sid, feed_name)
                 feed_items = self._feeds.get(feed_name, {})
                 for eid in eids:
                     item = feed_items.get(eid)
@@ -396,8 +445,8 @@ class MemoryCacheStore(CacheStore):
                         for stu in item.get("stop_time_updates", []):
                             if str(stu.get("stop_id")) in match_sids:
                                 res.upcoming_updates.append({
-                                    "trip_id": item.get("trip_id"),
-                                    "route_id": item.get("route_id"),
+                                    "trip_id": _add_prefix(item.get("trip_id"), pref) if pref else item.get("trip_id"),
+                                    "route_id": _add_prefix(item.get("route_id"), pref) if pref else item.get("route_id"),
                                     "feed_source": item.get("feed_source") or feed_name,
                                     "stop_sequence": stu.get("stop_sequence"),
                                     "arrival": stu.get("arrival"),
@@ -405,7 +454,7 @@ class MemoryCacheStore(CacheStore):
                                     "schedule_relationship": stu.get("schedule_relationship"),
                                 })
                     elif feed_name == "alerts" or "alert" in feed_name:
-                        res.alerts.append(Alert(**item))
+                        res.alerts.append(Alert(**_apply_prefix_to_item(item, pref)))
         return res
 
     def _get_leader_file_path(self, lock_key: str) -> Path:
@@ -613,12 +662,13 @@ class RedisCacheStore(CacheStore):
         res = RouteRealtime(route_id=rid)
         refs = await self._refs_for("route", rid)
         for feed_name, item in await self._resolve_refs(refs):
+            norm = _apply_prefix_to_item(item, _matched_prefix(rid, feed_name))
             if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
-                res.trip_updates.append(TripUpdate(**item))
+                res.trip_updates.append(TripUpdate(**norm))
             elif feed_name == "vehicle_positions" or "vehicle" in feed_name:
-                res.vehicles.append(VehiclePosition(**item))
+                res.vehicles.append(VehiclePosition(**norm))
             elif feed_name == "alerts" or "alert" in feed_name:
-                res.alerts.append(Alert(**item))
+                res.alerts.append(Alert(**norm))
         return res
 
     async def get_by_trip(self, trip_id: str) -> TripRealtime:
@@ -626,10 +676,11 @@ class RedisCacheStore(CacheStore):
         res = TripRealtime(trip_id=tid)
         refs = await self._refs_for("trip", tid)
         for feed_name, item in await self._resolve_refs(refs):
+            norm = _apply_prefix_to_item(item, _matched_prefix(tid, feed_name))
             if (feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name) and not res.trip_update:
-                res.trip_update = TripUpdate(**item)
+                res.trip_update = TripUpdate(**norm)
             elif (feed_name == "vehicle_positions" or "vehicle" in feed_name) and not res.vehicle:
-                res.vehicle = VehiclePosition(**item)
+                res.vehicle = VehiclePosition(**norm)
         return res
 
     async def get_by_stop(self, stop_id: str) -> StopRealtime:
@@ -638,12 +689,13 @@ class RedisCacheStore(CacheStore):
         refs = await self._refs_for("stop", sid)
         for feed_name, item in await self._resolve_refs(refs):
             match_sids = set(_lookup_ids(sid, feed_name))
+            pref = _matched_prefix(sid, feed_name)
             if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
                 for stu in item.get("stop_time_updates", []):
                     if str(stu.get("stop_id")) in match_sids:
                         res.upcoming_updates.append({
-                            "trip_id": item.get("trip_id"),
-                            "route_id": item.get("route_id"),
+                            "trip_id": _add_prefix(item.get("trip_id"), pref) if pref else item.get("trip_id"),
+                            "route_id": _add_prefix(item.get("route_id"), pref) if pref else item.get("route_id"),
                             "feed_source": feed_name,
                             "stop_sequence": stu.get("stop_sequence"),
                             "arrival": stu.get("arrival"),
@@ -651,7 +703,7 @@ class RedisCacheStore(CacheStore):
                             "schedule_relationship": stu.get("schedule_relationship"),
                         })
             elif feed_name == "alerts" or "alert" in feed_name:
-                res.alerts.append(Alert(**item))
+                res.alerts.append(Alert(**_apply_prefix_to_item(item, pref)))
         return res
 
     async def acquire_leader_lock(self, lock_key: str, worker_id: str, ttl: int = 45) -> bool:
