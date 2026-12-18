@@ -407,6 +407,11 @@ def _parse_trip_update(entity, feed_source: str) -> Dict[str, Any]:
                 "time": d.time if d.HasField("time") else None,
                 "uncertainty": d.uncertainty if d.HasField("uncertainty") else None,
             }
+        # Feeds such as India OTD/Reclaim populate only `arrival` and omit `departure`.
+        # Mirror `arrival` into `departure` when `departure` is absent so UIs reading
+        # `departure` work consistently across all countries.
+        if dep is None and arr is not None:
+            dep = dict(arr)
 
         stop_time_updates.append({
             "stop_sequence": stu.stop_sequence if stu.HasField("stop_sequence") else None,
