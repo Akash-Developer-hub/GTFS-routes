@@ -362,6 +362,28 @@ _ALERT_SEVERITY_MAP = {
 }
 
 
+_MTC_BUS_TYPE_MAP = {
+    "O":  "ORDINARY",
+    "S":  "EXECUTIVE",
+    "SE": "EXECUTIVE",
+    "ZE": "AC",
+    "Z":  "AC",
+    "X":  "EXPRESS",
+    "XS": "SPECIAL",
+    "OS": "NON_AC",
+}
+
+
+def _extract_bus_type(trip_id: Optional[str], feed_source: str) -> Optional[str]:
+    """Derive MTC bus service tier from trip_id ('<seq>-<CODE>-<UP|DOWN>-<id>')."""
+    if not trip_id or "mtc" not in (feed_source or "").lower():
+        return None
+    parts = str(trip_id).split("-")
+    if len(parts) >= 3 and parts[2] in ("UP", "DOWN"):
+        return _MTC_BUS_TYPE_MAP.get(parts[1].upper())
+    return None
+
+
 def _parse_trip_update(entity, feed_source: str) -> Dict[str, Any]:
     tu = entity.trip_update
     has_trip = tu.HasField("trip")
@@ -434,6 +456,7 @@ def _parse_trip_update(entity, feed_source: str) -> Dict[str, Any]:
         "timestamp": tu.timestamp if tu.HasField("timestamp") else None,
         "delay": tu.delay if tu.HasField("delay") else None,
         "stop_time_updates": stop_time_updates,
+        "bus_type": _extract_bus_type(trip_desc["trip_id"], feed_source),
         "feed_source": feed_source,
     }
 
@@ -444,13 +467,14 @@ def _parse_vehicle_position(entity, feed_source: str) -> Dict[str, Any]:
     t_desc = vp.trip if (vp and vp.HasField("trip")) else None
     pos = vp.position if (vp and vp.HasField("position")) else None
 
+    trip_id = t_desc.trip_id if (t_desc and t_desc.HasField("trip_id")) else None
     return {
         "entity_id": entity.id,
         "is_deleted": getattr(entity, "is_deleted", False),
         "vehicle_id": v_desc.id if (v_desc and v_desc.HasField("id")) else entity.id,
         "label": v_desc.label if (v_desc and v_desc.HasField("label")) else None,
         "license_plate": v_desc.license_plate if (v_desc and v_desc.HasField("license_plate")) else None,
-        "trip_id": t_desc.trip_id if (t_desc and t_desc.HasField("trip_id")) else None,
+        "trip_id": trip_id,
         "route_id": t_desc.route_id if (t_desc and t_desc.HasField("route_id")) else None,
         "direction_id": t_desc.direction_id if (t_desc and t_desc.HasField("direction_id")) else None,
         "start_time": t_desc.start_time if (t_desc and t_desc.HasField("start_time")) else None,
@@ -480,6 +504,7 @@ def _parse_vehicle_position(entity, feed_source: str) -> Dict[str, Any]:
             if (vp and vp.HasField("occupancy_status"))
             else None
         ),
+        "bus_type": _extract_bus_type(trip_id, feed_source),
         "feed_source": feed_source,
     }
 

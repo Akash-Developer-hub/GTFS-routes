@@ -848,6 +848,139 @@ def _load_sub_regions(
     return sub_regions
 
 
+def _has_hub_tables(conn: sqlite3.Connection) -> bool:
+    """Return True if *conn* contains both `hubs` and `stop_hubs` tables."""
+    try:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('hubs', 'stop_hubs')"
+        ).fetchall()
+        return len(rows) == 2
+    except Exception:
+        return False
+
+
+def _parse_hub_tiers(tier: Optional[str]) -> list[int]:
+    """Parse optional tier filter like '1' or '1,2' into a list of ints."""
+    if tier is None or hasattr(tier, "default"):
+        return []
+    out: list[int] = []
+    for part in str(tier).split(","):
+        p = part.strip()
+        if p:
+            try:
+                out.append(int(p))
+            except ValueError:
+                pass
+    return out
+
+
+def _resolve_major_station_flag(
+    major_station: Optional[bool] = None,
+    majorStation: Optional[bool] = None,
+    is_major_junction: Optional[bool] = None,
+    tier: Optional[str] = None,
+) -> tuple[bool, list[int]]:
+    """Normalize major_station / alias flags and optional tier list."""
+    tiers = _parse_hub_tiers(tier)
+    flag = False
+    for v in (major_station, majorStation, is_major_junction):
+        if v is not None and not hasattr(v, "default") and bool(v):
+            flag = True
+            break
+    if tiers:
+        flag = True
+    return flag, tiers
+
+
+def _major_hub_join_and_where(
+    conn: sqlite3.Connection,
+    stop_alias: str = "s",
+    tiers: Optional[list[int]] = None,
+) -> tuple[str, str, list, str]:
+    """
+    Build (join_sql, where_sql, params, order_prefix) to restrict stops to major
+    hubs using `stop_hubs` + `hubs` when available, falling back to `location_type = '1'`
+    on older SQLites without hub tables.
+    """
+    if _has_hub_tables(conn):
+        join_sql = (
+            f"JOIN stop_hubs _sh ON _sh.stop_id = {stop_alias}.stop_id "
+            f"JOIN hubs _h ON _h.hub_id = _sh.hub_id"
+        )
+        if tiers:
+            ph = ",".join("?" * len(tiers))
+            return join_sql, f"_h.tier IN ({ph})", list(tiers), "_h.score DESC, "
+        return join_sql, "_h.is_major_junction = 1", [], "_h.score DESC, "
+
+    # Fallback on DBs without hubs/stop_hubs tables
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(stops)").fetchall()}
+    if "location_type" in cols:
+        return "", f"{stop_alias}.location_type = '1'", [], ""
+    return "", "1=1", [], ""
+
+
+def _filter_stop_dicts_to_major_hubs(
+    db_path: Path,
+    stops: list[dict],
+    tiers: Optional[list[int]] = None,
+) -> list[dict]:
+    """Filter a list of stop dicts to only those belonging to major hubs in *db_path*."""
+    if not stops or not db_path.is_file():
+        return stops
+    stop_ids = [str(s["stop_id"]) for s in stops if s.get("stop_id") is not None]
+    if not stop_ids:
+        return []
+    with _open_db(db_path) as conn:
+        if not _has_hub_tables(conn):
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(stops)").fetchall()}
+            if "location_type" not in cols:
+                return stops
+            ph = ",".join("?" * len(stop_ids))
+            allowed = {
+                str(r[0])
+                for r in conn.execute(
+                    f"SELECT stop_id FROM stops WHERE stop_id IN ({ph}) AND location_type = '1'",
+                    stop_ids,
+                ).fetchall()
+            }
+            return [s for s in stops if str(s.get("stop_id")) in allowed]
+
+        ph = ",".join("?" * len(stop_ids))
+        if tiers:
+            ph_t = ",".join("?" * len(tiers))
+            rows = conn.execute(
+                f"""
+                SELECT sh.stop_id, h.hub_id, h.hub_name, h.tier, h.is_major_junction, h.score
+                FROM stop_hubs sh
+                JOIN hubs h ON h.hub_id = sh.hub_id
+                WHERE sh.stop_id IN ({ph}) AND h.tier IN ({ph_t})
+                """,
+                [*stop_ids, *tiers],
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT sh.stop_id, h.hub_id, h.hub_name, h.tier, h.is_major_junction, h.score
+                FROM stop_hubs sh
+                JOIN hubs h ON h.hub_id = sh.hub_id
+                WHERE sh.stop_id IN ({ph}) AND h.is_major_junction = 1
+                """,
+                stop_ids,
+            ).fetchall()
+        hub_map = {str(r["stop_id"]): dict(r) for r in rows}
+
+    filtered = []
+    for s in stops:
+        h = hub_map.get(str(s.get("stop_id")))
+        if h is not None:
+            out = dict(s)
+            out["hub_id"] = h["hub_id"]
+            out["tier"] = h["tier"]
+            out["is_major_junction"] = h["is_major_junction"]
+            filtered.append(out)
+    return filtered
+
+
 def _resolve_sub_region_filter(
     conn: sqlite3.Connection,
     sub_region: Optional[str],
@@ -2711,6 +2844,10 @@ def stops_nearby(
     region: Optional[str] = Query(default=None, description="Optional region / database"),
     region_id: Optional[str] = Query(default=None, description="Alias for region identifier"),
     regionId: Optional[str] = Query(default=None, description="Alias for region identifier (camelCase)"),
+    major_station: bool = Query(default=False, description="Only return stops belonging to major hubs/junctions (hubs.is_major_junction = 1)"),
+    majorStation: Optional[bool] = Query(default=None, description="Alias for major_station (camelCase)"),
+    is_major_junction: Optional[bool] = Query(default=None, description="Alias for major_station"),
+    tier: Optional[str] = Query(default=None, description="Optional hub tier filter (e.g. '1' or '1,2'); implies major_station=true"),
     hierarchy: bool = Query(default=False, description="Return full hierarchical envelope with geo & level metadata"),
     fallback: bool = Query(default=True, description="If no active stops within 500m, cascade to city, state, country"),
     response: Response = None,
@@ -2740,12 +2877,14 @@ def stops_nearby(
         fallback = True
 
     selected_region = regionId or region_id or region
+    only_major, major_tiers = _resolve_major_station_flag(major_station, majorStation, is_major_junction, tier)
+    fetch_limit = min(limit * 5, 250) if only_major else limit
     if fallback:
         res = _search_active_stops_hierarchy(
             lat=lat,
             lon=lon,
             radius=radius,
-            limit=limit,
+            limit=fetch_limit,
             route_type=route_type,
             group_parent=group_parent,
             region=selected_region,
@@ -2761,7 +2900,7 @@ def stops_nearby(
         grid = _get_spatial_grid(db_path)
         cand = grid.query(lat, lon, radius / 1000.0)
         stops = _query_active_stops_for_candidates(
-            db_path, cand, grid=grid, limit=limit, route_type=route_type, group_parent=group_parent, require_active=True
+            db_path, cand, grid=grid, limit=fetch_limit, route_type=route_type, group_parent=group_parent, require_active=True
         )
         res = {
             "success": len(stops) > 0,
@@ -2774,6 +2913,14 @@ def stops_nearby(
             "count": len(stops),
             "stops": stops,
         }
+
+    if only_major and res.get("stops"):
+        found_db = _find_db_for_coords(lat, lon, region=selected_region)
+        if found_db:
+            filtered_stops = _filter_stop_dicts_to_major_hubs(found_db[0], res["stops"], tiers=major_tiers)[:limit]
+            res["stops"] = filtered_stops
+            res["count"] = len(filtered_stops)
+            res["success"] = len(filtered_stops) > 0
 
     _apply_search_headers(response, res)
 
@@ -3107,11 +3254,16 @@ def stops_bbox(
     zoom: Optional[float] = Query(default=None, description="Current map zoom level"),
     limit: int = Query(default=200, ge=1, le=2000, description="Max stops to return"),
     region: Optional[str] = Query(default=None, description="Optional region / database"),
+    major_station: bool = Query(default=False, description="Only return stops belonging to major hubs/junctions (hubs.is_major_junction = 1)"),
+    majorStation: Optional[bool] = Query(default=None, description="Alias for major_station (camelCase)"),
+    is_major_junction: Optional[bool] = Query(default=None, description="Alias for major_station"),
+    tier: Optional[str] = Query(default=None, description="Optional hub tier filter (e.g. '1' or '1,2'); implies major_station=true"),
     response: Response = None,
 ):
     """
     Return stops within the visible map bounding box.
-    Returns nothing at zoom < 11, only stations at 11 <= zoom < 14, and all stops at zoom >= 14.
+    When major_station=true (or tier is set), returns only major hub stops (works at any zoom).
+    Otherwise returns nothing at zoom < 11, only stations at 11 <= zoom < 14, and all stops at zoom >= 14.
     """
     if hasattr(zoom, "default"):
         zoom = None
@@ -3120,7 +3272,9 @@ def stops_bbox(
     if hasattr(region, "default"):
         region = None
 
-    if zoom is not None and zoom < 11:
+    only_major, major_tiers = _resolve_major_station_flag(major_station, majorStation, is_major_junction, tier)
+
+    if not only_major and zoom is not None and zoom < 11:
         if response:
             response.headers["Cache-Control"] = "public, max-age=3600"
         return []
@@ -3142,33 +3296,131 @@ def stops_bbox(
         has_platform = "platform_code" in cols
 
         select_cols = [
-            "stop_id", "stop_name", "CAST(stop_lat AS REAL) as lat", "CAST(stop_lon AS REAL) as lon"
+            "s.stop_id", "s.stop_name", "CAST(s.stop_lat AS REAL) as lat", "CAST(s.stop_lon AS REAL) as lon"
         ]
         if has_parent:
-            select_cols.append("parent_station")
+            select_cols.append("s.parent_station")
         if has_loc_type:
-            select_cols.append("location_type")
+            select_cols.append("s.location_type")
         if has_platform:
-            select_cols.append("platform_code")
+            select_cols.append("s.platform_code")
 
+        join_sql = ""
         where_clauses = [
-            "CAST(stop_lat AS REAL) BETWEEN ? AND ?",
-            "CAST(stop_lon AS REAL) BETWEEN ? AND ?",
+            "CAST(s.stop_lat AS REAL) BETWEEN ? AND ?",
+            "CAST(s.stop_lon AS REAL) BETWEEN ? AND ?",
         ]
+        query_params: list = [min_lat, max_lat, min_lon, max_lon]
+        order_sql = ""
 
-        if zoom is not None and zoom < 14:
+        if only_major:
+            hub_join, hub_where, hub_params, order_prefix = _major_hub_join_and_where(conn, stop_alias="s", tiers=major_tiers)
+            join_sql = hub_join
+            where_clauses.append(hub_where)
+            query_params.extend(hub_params)
+            if hub_join:
+                select_cols.extend(["_h.hub_id", "_h.tier", "_h.is_major_junction", "_h.route_count", "_h.daily_departures"])
+                order_sql = f"ORDER BY {order_prefix}s.stop_name"
+        elif zoom is not None and zoom < 14:
             if has_loc_type:
-                where_clauses.append("location_type = '1'")
+                where_clauses.append("s.location_type = '1'")
             elif has_parent:
-                where_clauses.append("(parent_station IS NULL OR parent_station = '')")
+                where_clauses.append("(s.parent_station IS NULL OR s.parent_station = '')")
 
-        query = f"SELECT {', '.join(select_cols)} FROM stops WHERE {' AND '.join(where_clauses)} LIMIT ?"
-        rows = conn.execute(query, (min_lat, max_lat, min_lon, max_lon, limit)).fetchall()
+        query_params.append(limit)
+        query = f"SELECT {', '.join(select_cols)} FROM stops s {join_sql} WHERE {' AND '.join(where_clauses)} {order_sql} LIMIT ?"
+        rows = conn.execute(query, query_params).fetchall()
         result = [dict(r) for r in rows]
 
     if response:
         response.headers["Cache-Control"] = "public, max-age=3600"
     return result
+
+
+@app.get("/api/hubs")
+def list_hubs(
+    region: Optional[str] = Query(default=None, description="Optional region / database override"),
+    region_id: Optional[str] = Query(default=None, description="Alias for region identifier"),
+    regionId: Optional[str] = Query(default=None, description="Alias for region identifier (camelCase)"),
+    sub_region: Optional[str] = Query(default=None, description="Optional sub_region_id filter"),
+    sub_region_id: Optional[str] = Query(default=None, description="Alias for sub_region"),
+    subRegion: Optional[str] = Query(default=None, description="Alias for sub_region (camelCase)"),
+    tier: Optional[str] = Query(default=None, description="Optional tier filter, e.g. '1' or '1,2'"),
+    major_only: bool = Query(default=True, description="Only return major junctions (is_major_junction = 1)"),
+    min_lat: Optional[float] = Query(default=None),
+    max_lat: Optional[float] = Query(default=None),
+    min_lon: Optional[float] = Query(default=None),
+    max_lon: Optional[float] = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=2000),
+    mode: str = Query(default=DEFAULT_MODE),
+):
+    """Query merged transit hubs/major junctions from the `hubs` table (returns [] if DB has no hubs table)."""
+    target_region = regionId or region_id or region
+    selected_sr = subRegion or sub_region_id or sub_region
+    tiers = _parse_hub_tiers(tier)
+
+    with _db_or_region(region=target_region, mode=mode) as conn:
+        if not _has_hub_tables(conn):
+            return {"total": 0, "hubs": []}
+        where_clauses: list[str] = []
+        params: list = []
+        if tiers:
+            ph = ",".join("?" * len(tiers))
+            where_clauses.append(f"tier IN ({ph})")
+            params.extend(tiers)
+        elif major_only:
+            where_clauses.append("is_major_junction = 1")
+        if selected_sr and str(selected_sr).strip():
+            where_clauses.append("sub_region_id = ?")
+            params.append(str(selected_sr).strip())
+        if min_lat is not None and max_lat is not None:
+            where_clauses.append("hub_lat BETWEEN ? AND ?")
+            params.extend([min_lat, max_lat])
+        if min_lon is not None and max_lon is not None:
+            where_clauses.append("hub_lon BETWEEN ? AND ?")
+            params.extend([min_lon, max_lon])
+
+        where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+        order_sql = "ORDER BY rank_in_sub_region ASC" if (selected_sr and str(selected_sr).strip()) else "ORDER BY score DESC"
+        rows = conn.execute(
+            f"SELECT * FROM hubs {where_sql} {order_sql} LIMIT ?",
+            [*params, limit],
+        ).fetchall()
+        hubs_list = [dict(r) for r in rows]
+    return {"total": len(hubs_list), "hubs": hubs_list}
+
+
+@app.get("/api/hubs/{hub_id}/stops")
+def hub_stops(
+    hub_id: str,
+    region: Optional[str] = Query(default=None, description="Optional region / database override"),
+    region_id: Optional[str] = Query(default=None, description="Alias for region identifier"),
+    regionId: Optional[str] = Query(default=None, description="Alias for region identifier (camelCase)"),
+    mode: str = Query(default=DEFAULT_MODE),
+):
+    """Return all GTFS stops merged into *hub_id* via `stop_hubs`."""
+    target_region = regionId or region_id or region
+    with _db_or_region(region=target_region, mode=mode) as conn:
+        if not _has_hub_tables(conn):
+            raise HTTPException(status_code=404, detail="Hubs table not available in this database")
+        hub_row = conn.execute("SELECT * FROM hubs WHERE hub_id = ?", (hub_id,)).fetchone()
+        if not hub_row:
+            raise HTTPException(status_code=404, detail=f"hub_id '{hub_id}' not found")
+        stop_rows = conn.execute(
+            """
+            SELECT s.*, sh.route_count AS hub_stop_route_count, sh.daily_departures AS hub_stop_daily_departures
+            FROM stop_hubs sh
+            JOIN stops s ON s.stop_id = sh.stop_id
+            WHERE sh.hub_id = ?
+            ORDER BY sh.daily_departures DESC, s.stop_name
+            """,
+            (hub_id,),
+        ).fetchall()
+    return {
+        "hub": dict(hub_row),
+        "total": len(stop_rows),
+        "stops": [dict(r) for r in stop_rows],
+    }
 
 
 @app.get("/api/agencies")
@@ -3337,6 +3589,10 @@ def agency_stops(
     region: Optional[str] = Query(default=None, description="Optional region / database override"),
     region_id: Optional[str] = Query(default=None, description="Alias for region identifier"),
     regionId: Optional[str] = Query(default=None, description="Alias for region identifier (camelCase)"),
+    major_station: bool = Query(default=False, description="Only return stops belonging to major hubs/junctions (hubs.is_major_junction = 1)"),
+    majorStation: Optional[bool] = Query(default=None, description="Alias for major_station (camelCase)"),
+    is_major_junction: Optional[bool] = Query(default=None, description="Alias for major_station"),
+    tier: Optional[str] = Query(default=None, description="Optional hub tier filter (e.g. '1' or '1,2'); implies major_station=true"),
     mode: str = Query(
         default=DEFAULT_MODE,
         description="Which service to query: 'transit' (bus), 'ferry' "
@@ -3345,6 +3601,7 @@ def agency_stops(
     ),
 ):
     """Every stop served by at least one route of *agency_id*."""
+    only_major, major_tiers = _resolve_major_station_flag(major_station, majorStation, is_major_junction, tier)
     db_path = _find_db_for_agency(agency_id, region=region, region_id=region_id, regionId=regionId, mode=mode)
     with _open_db(db_path) as conn:
         if not _agency_rows(conn, agency_id):
@@ -3352,19 +3609,25 @@ def agency_stops(
                 status_code=404,
                 detail=f"agency_id '{agency_id}' not found in mode '{mode}'",
             )
+        hub_join, hub_where, hub_params, order_prefix = (
+            _major_hub_join_and_where(conn, stop_alias="s", tiers=major_tiers)
+            if only_major else ("", "", [], "")
+        )
+        extra_where = f" AND {hub_where}" if hub_where else ""
         rows = conn.execute(
-            """
+            f"""
             SELECT DISTINCT s.stop_id, s.stop_code, s.stop_name,
                    CAST(s.stop_lat AS REAL) AS lat,
                    CAST(s.stop_lon AS REAL) AS lon
             FROM stops s
+            {hub_join}
             JOIN stop_times st ON st.stop_id  = s.stop_id
             JOIN trips      t  ON st.trip_id  = t.trip_id
             JOIN routes     r  ON t.route_id  = r.route_id
-            WHERE r.agency_id = ?
-            ORDER BY s.stop_name
+            WHERE r.agency_id = ?{extra_where}
+            ORDER BY {order_prefix}s.stop_name
             """,
-            (agency_id,),
+            (agency_id, *hub_params),
         ).fetchall()
         stop_tr = _get_stop_translations(conn, lang or "en")
     result = [dict(r) for r in rows]
@@ -3387,6 +3650,10 @@ def gtfs_stops(
     sub_region_id: Optional[str] = Query(default=None, description="Alias for sub_region"),
     subRegion: Optional[str] = Query(default=None, description="Alias for sub_region (camelCase)"),
     subRegionId: Optional[str] = Query(default=None, description="Alias for sub_region (camelCase)"),
+    major_station: bool = Query(default=False, description="Only return stops belonging to major hubs/junctions (hubs.is_major_junction = 1)"),
+    majorStation: Optional[bool] = Query(default=None, description="Alias for major_station (camelCase)"),
+    is_major_junction: Optional[bool] = Query(default=None, description="Alias for major_station"),
+    tier: Optional[str] = Query(default=None, description="Optional hub tier filter (e.g. '1' or '1,2'); implies major_station=true"),
     mode: str = Query(
         default=DEFAULT_MODE,
         description="Which service to query: 'transit' (bus), 'ferry' "
@@ -3396,11 +3663,17 @@ def gtfs_stops(
 ):
     target_region = regionId or region_id or region
     selected_sub_region = subRegionId or subRegion or sub_region_id or sub_region
+    only_major, major_tiers = _resolve_major_station_flag(major_station, majorStation, is_major_junction, tier)
     with _db_or_region(region=target_region, mode=mode) as conn:
         sr_filter = _resolve_sub_region_filter(conn, selected_sub_region)
         has_stop_routes = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_routes'"
         ).fetchone() is not None
+        hub_join, hub_where, hub_params, order_prefix = (
+            _major_hub_join_and_where(conn, stop_alias="s", tiers=major_tiers)
+            if only_major else ("", "", [], "")
+        )
+        hub_and = f" AND {hub_where}" if hub_where else ""
         if sr_filter is not None:
             kind, vals = sr_filter
             if kind == "empty":
@@ -3420,10 +3693,11 @@ def gtfs_stops(
                         JOIN routes      r  ON r.route_id = srr.route_id
                         JOIN stop_routes sr ON sr.route_id = r.route_id
                         JOIN stops       s  ON s.stop_id = sr.stop_id
-                        WHERE srr.sub_region_id IN ({ph}){ag_clause}
-                        ORDER BY s.stop_name
+                        {hub_join}
+                        WHERE srr.sub_region_id IN ({ph}){ag_clause}{hub_and}
+                        ORDER BY {order_prefix}s.stop_name
                         """,
-                        [*vals, *ag_params],
+                        [*vals, *ag_params, *hub_params],
                     ).fetchall()
                 else:
                     rows = conn.execute(
@@ -3437,10 +3711,11 @@ def gtfs_stops(
                         JOIN trips      t  ON t.route_id = r.route_id
                         JOIN stop_times st ON st.trip_id = t.trip_id
                         JOIN stops      s  ON s.stop_id = st.stop_id
-                        WHERE srr.sub_region_id IN ({ph}){ag_clause}
-                        ORDER BY s.stop_name
+                        {hub_join}
+                        WHERE srr.sub_region_id IN ({ph}){ag_clause}{hub_and}
+                        ORDER BY {order_prefix}s.stop_name
                         """,
-                        [*vals, *ag_params],
+                        [*vals, *ag_params, *hub_params],
                     ).fetchall()
             else:
                 if agency_id and agency_id.strip() and agency_id.strip() not in vals:
@@ -3455,12 +3730,13 @@ def gtfs_stops(
                                CAST(s.stop_lon AS REAL) AS lon,
                                s.zone_id, s.platform_code
                         FROM stops s
+                        {hub_join}
                         JOIN stop_routes sr ON sr.stop_id = s.stop_id
                         JOIN routes      r  ON sr.route_id = r.route_id
-                        WHERE r.agency_id IN ({ph_ag})
-                        ORDER BY s.stop_name
+                        WHERE r.agency_id IN ({ph_ag}){hub_and}
+                        ORDER BY {order_prefix}s.stop_name
                         """,
-                        target_ags,
+                        [*target_ags, *hub_params],
                     ).fetchall()
                 else:
                     rows = conn.execute(
@@ -3470,29 +3746,45 @@ def gtfs_stops(
                                CAST(s.stop_lon AS REAL) AS lon,
                                s.zone_id, s.platform_code
                         FROM stops s
+                        {hub_join}
                         JOIN stop_times st ON st.stop_id = s.stop_id
                         JOIN trips      t  ON st.trip_id = t.trip_id
                         JOIN routes     r  ON t.route_id = r.route_id
-                        WHERE r.agency_id IN ({ph_ag})
-                        ORDER BY s.stop_name
+                        WHERE r.agency_id IN ({ph_ag}){hub_and}
+                        ORDER BY {order_prefix}s.stop_name
                         """,
-                        target_ags,
+                        [*target_ags, *hub_params],
                     ).fetchall()
         elif agency_id and agency_id.strip():
             rows = conn.execute(
-                """
+                f"""
                 SELECT DISTINCT s.stop_id, s.stop_code, s.stop_name,
                        CAST(s.stop_lat AS REAL) AS lat,
                        CAST(s.stop_lon AS REAL) AS lon,
                        s.zone_id, s.platform_code
                 FROM stops s
+                {hub_join}
                 JOIN stop_times st ON st.stop_id = s.stop_id
                 JOIN trips      t  ON st.trip_id = t.trip_id
                 JOIN routes     r  ON t.route_id = r.route_id
-                WHERE r.agency_id = ?
-                ORDER BY s.stop_name
+                WHERE r.agency_id = ?{hub_and}
+                ORDER BY {order_prefix}s.stop_name
                 """,
-                (agency_id.strip(),),
+                (agency_id.strip(), *hub_params),
+            ).fetchall()
+        elif only_major:
+            rows = conn.execute(
+                f"""
+                SELECT s.stop_id, s.stop_code, s.stop_name,
+                       CAST(s.stop_lat AS REAL) AS lat,
+                       CAST(s.stop_lon AS REAL) AS lon,
+                       s.zone_id, s.platform_code
+                FROM stops s
+                {hub_join}
+                WHERE {hub_where}
+                ORDER BY {order_prefix}s.stop_name
+                """,
+                hub_params,
             ).fetchall()
         else:
             rows = conn.execute(

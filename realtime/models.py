@@ -129,6 +129,7 @@ class TripUpdate(BaseModel):
     timestamp: Optional[int] = None
     delay: Optional[int] = None
     stop_time_updates: List[StopTimeUpdate] = Field(default_factory=list)
+    bus_type: Optional[str] = None
     feed_source: Optional[str] = None
 
 
@@ -149,6 +150,7 @@ class VehiclePosition(BaseModel):
     timestamp: Optional[int] = None
     congestion_level: Optional[str] = None
     occupancy_status: Optional[str] = None
+    bus_type: Optional[str] = None
     feed_source: Optional[str] = None
 
 

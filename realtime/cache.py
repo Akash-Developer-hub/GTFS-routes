@@ -447,6 +447,7 @@ class MemoryCacheStore(CacheStore):
                                 res.upcoming_updates.append({
                                     "trip_id": _add_prefix(item.get("trip_id"), pref) if pref else item.get("trip_id"),
                                     "route_id": _add_prefix(item.get("route_id"), pref) if pref else item.get("route_id"),
+                                    "bus_type": item.get("bus_type"),
                                     "feed_source": item.get("feed_source") or feed_name,
                                     "stop_sequence": stu.get("stop_sequence"),
                                     "arrival": stu.get("arrival"),
@@ -696,6 +697,7 @@ class RedisCacheStore(CacheStore):
                         res.upcoming_updates.append({
                             "trip_id": _add_prefix(item.get("trip_id"), pref) if pref else item.get("trip_id"),
                             "route_id": _add_prefix(item.get("route_id"), pref) if pref else item.get("route_id"),
+                            "bus_type": item.get("bus_type"),
                             "feed_source": feed_name,
                             "stop_sequence": stu.get("stop_sequence"),
                             "arrival": stu.get("arrival"),
