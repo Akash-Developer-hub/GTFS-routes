@@ -981,6 +981,42 @@ def _filter_stop_dicts_to_major_hubs(
     return filtered
 
 
+def _enrich_stop_dicts_with_hubs(
+    db_path: Path,
+    stops: list[dict],
+) -> list[dict]:
+    """Attach hub_id, tier, and is_major_junction onto stop dicts when *db_path* has hub tables."""
+    if not stops or not db_path.is_file():
+        return stops
+    stop_ids = [str(s["stop_id"]) for s in stops if s.get("stop_id") is not None]
+    if not stop_ids:
+        return stops
+    with _open_db(db_path) as conn:
+        if not _has_hub_tables(conn):
+            return stops
+        ph = ",".join("?" * len(stop_ids))
+        rows = conn.execute(
+            f"""
+            SELECT sh.stop_id, h.hub_id, h.tier, h.is_major_junction
+            FROM stop_hubs sh
+            JOIN hubs h ON h.hub_id = sh.hub_id
+            WHERE sh.stop_id IN ({ph})
+            """,
+            stop_ids,
+        ).fetchall()
+        hub_map = {str(r["stop_id"]): dict(r) for r in rows}
+
+    enriched = []
+    for s in stops:
+        out = dict(s)
+        h = hub_map.get(str(s.get("stop_id")))
+        out["hub_id"] = h["hub_id"] if h else None
+        out["tier"] = h["tier"] if h else 0
+        out["is_major_junction"] = h["is_major_junction"] if h else 0
+        enriched.append(out)
+    return enriched
+
+
 def _resolve_sub_region_filter(
     conn: sqlite3.Connection,
     sub_region: Optional[str],
@@ -2914,13 +2950,16 @@ def stops_nearby(
             "stops": stops,
         }
 
-    if only_major and res.get("stops"):
+    if res.get("stops"):
         found_db = _find_db_for_coords(lat, lon, region=selected_region)
         if found_db:
-            filtered_stops = _filter_stop_dicts_to_major_hubs(found_db[0], res["stops"], tiers=major_tiers)[:limit]
-            res["stops"] = filtered_stops
-            res["count"] = len(filtered_stops)
-            res["success"] = len(filtered_stops) > 0
+            if only_major:
+                filtered_stops = _filter_stop_dicts_to_major_hubs(found_db[0], res["stops"], tiers=major_tiers)[:limit]
+                res["stops"] = filtered_stops
+                res["count"] = len(filtered_stops)
+                res["success"] = len(filtered_stops) > 0
+            else:
+                res["stops"] = _enrich_stop_dicts_with_hubs(found_db[0], res["stops"])
 
     _apply_search_headers(response, res)
 
