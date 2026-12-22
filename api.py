@@ -6486,6 +6486,537 @@ def _gtfs_stop_id_from_osm(conn: sqlite3.Connection, osm_node_id: int) -> str:
     return row["stop_id"]
 
 
+# ── Coordinate-to-Coordinate Multi-Modal Journey Planner ──────────────────────
+
+def _plan_direct_legs(
+    conn: sqlite3.Connection,
+    start_stop_ids: list[str],
+    end_stop_ids: list[str],
+    active_set: set[str],
+    after_secs: int,
+    window_secs: int = 14400,
+    limit: int = 30,
+) -> list[dict]:
+    """
+    Fast windowed direct transit leg lookup between *start_stop_ids* and *end_stop_ids*.
+    Filters active services in Python to avoid SQLite's bound-parameter limit on large DBs.
+    """
+    if not active_set or not start_stop_ids or not end_stop_ids:
+        return []
+    start_ph = ",".join("?" * len(start_stop_ids))
+    end_ph = ",".join("?" * len(end_stop_ids))
+    start_str = _secs_to_hhmm(after_secs) + ":00"
+    end_str = _secs_to_hhmm(after_secs + window_secs) + ":00"
+
+    rows = conn.execute(
+        f"""
+        SELECT st_start.trip_id,
+               st_start.stop_id        AS from_stop_id,
+               st_start.departure_time AS departure_time,
+               st_end.stop_id          AS to_stop_id,
+               st_end.arrival_time     AS arrival_time,
+               st_start.stop_sequence  AS from_seq,
+               st_end.stop_sequence    AS to_seq,
+               t.route_id, t.trip_headsign, t.direction_id, t.service_id,
+               r.route_short_name, r.route_long_name, r.route_type,
+               r.route_color, r.route_text_color
+        FROM stop_times st_start
+        JOIN stop_times st_end ON st_end.trip_id = st_start.trip_id
+                              AND st_end.stop_id IN ({end_ph})
+                              AND CAST(st_end.stop_sequence AS INTEGER)
+                                > CAST(st_start.stop_sequence AS INTEGER)
+        JOIN trips  t ON t.trip_id  = st_start.trip_id
+        JOIN routes r ON r.route_id = t.route_id
+        WHERE st_start.stop_id IN ({start_ph})
+          AND st_start.departure_time >= ?
+          AND st_start.departure_time < ?
+        ORDER BY st_start.departure_time ASC
+        """,
+        [*end_stop_ids, *start_stop_ids, start_str, end_str],
+    ).fetchall()
+
+    out: list[dict] = []
+    seen_routes: set[tuple] = set()
+    for r in rows:
+        if r["service_id"] not in active_set:
+            continue
+        try:
+            dep = _gtfs_time_seconds(r["departure_time"])
+            arr = _gtfs_time_seconds(r["arrival_time"])
+        except (ValueError, IndexError):
+            continue
+        if dep < after_secs or arr < dep:
+            continue
+        rk = (r["route_id"], r["from_stop_id"], r["to_stop_id"], dep)
+        if rk in seen_routes:
+            continue
+        seen_routes.add(rk)
+        try:
+            rtype = int(r["route_type"]) if r["route_type"] not in (None, "") else 3
+        except (ValueError, TypeError):
+            rtype = 3
+        out.append({
+            "trip_id":          r["trip_id"],
+            "route_id":         r["route_id"],
+            "route_short_name": r["route_short_name"] or r["route_long_name"] or r["route_id"],
+            "route_long_name":  r["route_long_name"] or "",
+            "route_type":       rtype,
+            "mode":             _route_type_to_mode(rtype),
+            "route_color":      r["route_color"],
+            "route_text_color": r["route_text_color"],
+            "trip_headsign":    r["trip_headsign"] or "",
+            "direction_id":     r["direction_id"],
+            "from_stop_id":     r["from_stop_id"],
+            "departure_time":   _normalize_gtfs_time(r["departure_time"]),
+            "to_stop_id":       r["to_stop_id"],
+            "arrival_time":     _normalize_gtfs_time(r["arrival_time"]),
+            "_dep_secs":        dep,
+            "_arr_secs":        arr,
+        })
+        if len(out) >= limit:
+            break
+    out.sort(key=lambda x: (x["_arr_secs"], x["_dep_secs"]))
+    return out
+
+
+def _plan_nearby_stops(
+    grid: "_SpatialGrid",
+    lat: float,
+    lon: float,
+    max_walk_km: float,
+    max_stops: int = 12,
+) -> list[dict]:
+    """Find closest stops to (lat, lon), expanding search radius if none within max_walk_km."""
+    radii = [max_walk_km]
+    if max_walk_km < 5.0:
+        radii.append(5.0)
+    if max_walk_km < 15.0:
+        radii.append(15.0)
+    cands = []
+    for r_km in radii:
+        cands = grid.query(lat, lon, r_km)
+        if cands:
+            break
+    out = []
+    for c in cands[:max_stops]:
+        dist_km = round(c["distance_m"] / 1000.0, 3)
+        out.append({
+            "stop_id":   c["stop_id"],
+            "stop_name": c["stop_name"],
+            "lat":       c["lat"],
+            "lon":       c["lon"],
+            "dist_km":   dist_km,
+            "walk_secs": int(round((dist_km / 4.5) * 3600.0)),
+        })
+    return out
+
+
+def _plan_nearby_hubs(
+    conn: sqlite3.Connection,
+    grid: "_SpatialGrid",
+    lat: float,
+    lon: float,
+    search_km: float = 35.0,
+    max_hubs: int = 4,
+) -> list[dict]:
+    """
+    Find nearest major transit hubs (preferring rail-connected hubs) near (lat, lon),
+    returning each hub's metadata and member stop_ids.
+    Falls back to highest-route-count stops when `hubs` table is not present.
+    """
+    deg_lat = search_km / 111.0
+    deg_lon = search_km / max(10.0, 111.0 * math.cos(math.radians(lat)))
+
+    if _has_hub_tables(conn):
+        rows = conn.execute(
+            """
+            SELECT hub_id, hub_name, hub_lat, hub_lon, has_rail, tier, score
+            FROM hubs
+            WHERE is_major_junction = 1
+              AND hub_lat BETWEEN ? AND ?
+              AND hub_lon BETWEEN ? AND ?
+            ORDER BY has_rail DESC, tier ASC, score DESC
+            LIMIT 40
+            """,
+            (lat - deg_lat, lat + deg_lat, lon - deg_lon, lon + deg_lon),
+        ).fetchall()
+        scored = []
+        for r in rows:
+            d_km = _haversine_km(lat, lon, float(r["hub_lat"]), float(r["hub_lon"]))
+            if d_km <= search_km:
+                scored.append((0 if r["has_rail"] else 1, d_km, dict(r)))
+        scored.sort(key=lambda x: (x[0], x[1]))
+        hubs_out = []
+        for _, d_km, h in scored[:max_hubs]:
+            member_ids = [
+                mr[0]
+                for mr in conn.execute(
+                    "SELECT stop_id FROM stop_hubs WHERE hub_id = ?", (h["hub_id"],)
+                ).fetchall()
+            ]
+            if not member_ids:
+                continue
+            hubs_out.append({
+                "hub_id":    h["hub_id"],
+                "hub_name":  h["hub_name"],
+                "lat":       float(h["hub_lat"]),
+                "lon":       float(h["hub_lon"]),
+                "dist_km":   round(d_km, 3),
+                "stop_ids":  member_ids[:40],
+            })
+        if hubs_out:
+            return hubs_out
+
+    # Fallback when DB has no `hubs` table: pick busiest stops near (lat, lon)
+    cands = grid.query(lat, lon, min(search_km, 15.0))[:80]
+    if not cands:
+        return []
+    cand_ids = [c["stop_id"] for c in cands]
+    ph = ",".join("?" * len(cand_ids))
+    has_sr = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_routes'"
+    ).fetchone() is not None
+    deg_map: dict[str, int] = {}
+    if has_sr:
+        for sid, cnt in conn.execute(
+            f"SELECT stop_id, COUNT(DISTINCT route_id) FROM stop_routes WHERE stop_id IN ({ph}) GROUP BY stop_id",
+            cand_ids,
+        ).fetchall():
+            deg_map[sid] = int(cnt)
+    else:
+        for sid in cand_ids:
+            deg_map[sid] = 1
+
+    cands.sort(key=lambda c: (-deg_map.get(c["stop_id"], 0), c["distance_m"]))
+    hubs_out = []
+    used_coords: list[tuple[float, float]] = []
+    for c in cands:
+        if any(_haversine_km(c["lat"], c["lon"], ul, ulo) < 0.8 for ul, ulo in used_coords):
+            continue
+        used_coords.append((c["lat"], c["lon"]))
+        # Include stops within 350m as a virtual interchange cluster
+        cluster = [n["stop_id"] for n in grid.query(c["lat"], c["lon"], 0.35)[:20]]
+        if c["stop_id"] not in cluster:
+            cluster.insert(0, c["stop_id"])
+        hubs_out.append({
+            "hub_id":   f"cluster_{c['stop_id']}",
+            "hub_name": c["stop_name"],
+            "lat":      c["lat"],
+            "lon":      c["lon"],
+            "dist_km":  round(c["distance_m"] / 1000.0, 3),
+            "stop_ids": cluster,
+        })
+        if len(hubs_out) >= max_hubs:
+            break
+    return hubs_out
+
+
+@app.get("/api/journeys/plan")
+def plan_journey_coords(
+    from_lat: float = Query(..., description="Origin latitude (Point A)"),
+    from_lon: float = Query(..., description="Origin longitude (Point A)"),
+    to_lat: float = Query(..., description="Destination latitude (Point B)"),
+    to_lon: float = Query(..., description="Destination longitude (Point B)"),
+    at: Optional[str] = Query(
+        default=None,
+        description="Departure time: 'now', 'HH:MM', or 'YYYY-MM-DDTHH:MM'. Defaults to now.",
+    ),
+    max_walk_km: float = Query(default=2.0, ge=0.2, le=15.0, description="Max initial search radius around A and B in km"),
+    max_transfers: int = Query(default=2, ge=0, le=2, description="0 = direct, 1 = up to 1 transfer, 2 = up to 2 transfers (e.g. Bus -> Train -> Bus)"),
+    min_transfer_seconds: int = Query(default=180, ge=60, le=3600, description="Minimum transfer buffer in seconds"),
+    max_transfer_wait_seconds: int = Query(default=3600, ge=120, le=21600, description="Max wait at a transfer hub in seconds"),
+    limit: int = Query(default=5, ge=1, le=20, description="Max itineraries to return"),
+    region: Optional[str] = Query(default=None, description="Optional region / database override"),
+    region_id: Optional[str] = Query(default=None, description="Alias for region identifier"),
+    regionId: Optional[str] = Query(default=None, description="Alias for region identifier (camelCase)"),
+    mode: str = Query(default=DEFAULT_MODE),
+):
+    """
+    Plan multi-modal door-to-door transit journeys from coordinate A (from_lat, from_lon)
+    to coordinate B (to_lat, to_lon) within a single SQLite database.
+
+    Supports:
+    - Direct: Walk (x km) -> Bus/Train/Metro -> Walk (y km)
+    - 1 transfer: Walk -> Transit 1 -> Transfer -> Transit 2 -> Walk
+    - 2 transfers (hub-anchored): Walk -> Bus -> Train -> Bus -> Walk
+    """
+    selected_region = regionId or region_id or region
+    if selected_region and str(selected_region).strip():
+        db_path, reg_info = _resolve_region_db(str(selected_region).strip())
+    else:
+        found = _find_db_for_coords(from_lat, from_lon)
+        if not found:
+            raise HTTPException(
+                status_code=404,
+                detail="No transit database covers the origin coordinates.",
+            )
+        db_path, reg_info = found
+
+    grid = _get_spatial_grid(db_path)
+    origin_stops = _plan_nearby_stops(grid, from_lat, from_lon, max_walk_km, max_stops=12)
+    dest_stops = _plan_nearby_stops(grid, to_lat, to_lon, max_walk_km, max_stops=12)
+    if not origin_stops or not dest_stops:
+        return {
+            "from": {"lat": from_lat, "lon": from_lon},
+            "to": {"lat": to_lat, "lon": to_lon},
+            "database": db_path.name,
+            "journeys": [],
+            "note": "No nearby stops found around origin or destination.",
+        }
+
+    orig_map = {s["stop_id"]: s for s in origin_stops}
+    dest_map = {s["stop_id"]: s for s in dest_stops}
+    orig_ids = list(orig_map.keys())
+    dest_ids = list(dest_map.keys())
+    direct_air_km = round(_haversine_km(from_lat, from_lon, to_lat, to_lon), 2)
+
+    with _open_db(db_path) as conn:
+        tz = _get_db_timezone(conn)
+        if not at or not str(at).strip() or str(at).strip().lower() == "now":
+            now_dt = datetime.now(tz)
+            on_date = now_dt.date()
+            from_secs = now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+        else:
+            on_date, from_secs = _parse_at(at)
+
+        active_set = _active_services(conn, on_date)
+        if not active_set:
+            return {
+                "from": {"lat": from_lat, "lon": from_lon},
+                "to": {"lat": to_lat, "lon": to_lon},
+                "database": db_path.name,
+                "date": on_date.isoformat(),
+                "depart_after": _secs_to_hhmm(from_secs),
+                "journeys": [],
+                "note": "No active services on this date.",
+            }
+
+        stop_meta_cache: dict[str, dict] = {}
+        for s in origin_stops + dest_stops:
+            stop_meta_cache[s["stop_id"]] = s
+
+        def _get_stop_meta(sid: str) -> dict:
+            if sid not in stop_meta_cache:
+                r = conn.execute(
+                    "SELECT stop_id, stop_name, CAST(stop_lat AS REAL) AS lat, CAST(stop_lon AS REAL) AS lon FROM stops WHERE stop_id = ?",
+                    (sid,),
+                ).fetchone()
+                stop_meta_cache[sid] = dict(r) if r else {"stop_id": sid, "stop_name": sid, "lat": None, "lon": None}
+            return stop_meta_cache[sid]
+
+        def _make_transit_leg(leg: dict) -> dict:
+            fs = _get_stop_meta(leg["from_stop_id"])
+            ts = _get_stop_meta(leg["to_stop_id"])
+            return {
+                "type":             "transit",
+                "mode":             leg["mode"],
+                "route_id":         leg["route_id"],
+                "route_short_name": leg["route_short_name"],
+                "route_long_name":  leg["route_long_name"],
+                "route_color":      leg["route_color"],
+                "trip_id":          leg["trip_id"],
+                "trip_headsign":    leg["trip_headsign"],
+                "from_stop_id":     leg["from_stop_id"],
+                "from_stop_name":   fs["stop_name"],
+                "from_lat":         fs["lat"],
+                "from_lon":         fs["lon"],
+                "departure_time":   leg["departure_time"],
+                "to_stop_id":       leg["to_stop_id"],
+                "to_stop_name":     ts["stop_name"],
+                "to_lat":           ts["lat"],
+                "to_lon":           ts["lon"],
+                "arrival_time":     leg["arrival_time"],
+                "duration_minutes": max(1, int(round((leg["_arr_secs"] - leg["_dep_secs"]) / 60.0))),
+            }
+
+        def _make_transfer_leg(prev_leg: dict, next_leg: dict, hub_name: Optional[str] = None) -> dict:
+            fs = _get_stop_meta(prev_leg["to_stop_id"])
+            ts = _get_stop_meta(next_leg["from_stop_id"])
+            walk_m = 0
+            if fs.get("lat") is not None and ts.get("lat") is not None:
+                walk_m = int(round(_haversine_km(fs["lat"], fs["lon"], ts["lat"], ts["lon"]) * 1000.0))
+            wait_secs = max(0, next_leg["_dep_secs"] - prev_leg["_arr_secs"])
+            return {
+                "type":         "transfer",
+                "at_hub":       hub_name or fs["stop_name"],
+                "from_stop_id": prev_leg["to_stop_id"],
+                "to_stop_id":   next_leg["from_stop_id"],
+                "walk_meters":  walk_m,
+                "wait_minutes": int(round(wait_secs / 60.0)),
+            }
+
+        def _build_itinerary(transit_legs: list[dict], transfer_hubs: list[Optional[str]]) -> dict:
+            first_sid = transit_legs[0]["from_stop_id"]
+            last_sid = transit_legs[-1]["to_stop_id"]
+            w1 = orig_map.get(first_sid)
+            if w1 is None:
+                fs = _get_stop_meta(first_sid)
+                d1 = round(_haversine_km(from_lat, from_lon, fs["lat"], fs["lon"]), 3) if fs.get("lat") is not None else 0.0
+                w1 = {"stop_id": first_sid, "stop_name": fs["stop_name"], "dist_km": d1, "walk_secs": int(round((d1 / 4.5) * 3600.0))}
+            w2 = dest_map.get(last_sid)
+            if w2 is None:
+                ts = _get_stop_meta(last_sid)
+                d2 = round(_haversine_km(to_lat, to_lon, ts["lat"], ts["lon"]), 3) if ts.get("lat") is not None else 0.0
+                w2 = {"stop_id": last_sid, "stop_name": ts["stop_name"], "dist_km": d2, "walk_secs": int(round((d2 / 4.5) * 3600.0))}
+
+            legs_out: list[dict] = [
+                {
+                    "type":         "walk",
+                    "direction":    "to_boarding_stop",
+                    "distance_km":  w1["dist_km"],
+                    "walk_minutes": max(1, int(round(w1["walk_secs"] / 60.0))) if w1["dist_km"] > 0.02 else 0,
+                    "to_stop_id":   first_sid,
+                    "to_stop_name": w1["stop_name"],
+                }
+            ]
+            summary_parts = [f"Walk {w1['dist_km']:.2f} km to {w1['stop_name']}"]
+            total_walk_km = w1["dist_km"] + w2["dist_km"]
+
+            for i, tl in enumerate(transit_legs):
+                if i > 0:
+                    tr = _make_transfer_leg(transit_legs[i - 1], tl, transfer_hubs[i - 1] if i - 1 < len(transfer_hubs) else None)
+                    legs_out.append(tr)
+                    total_walk_km += tr["walk_meters"] / 1000.0
+                t_obj = _make_transit_leg(tl)
+                legs_out.append(t_obj)
+                summary_parts.append(
+                    f"{t_obj['mode'].capitalize()} {t_obj['route_short_name']} ({t_obj['from_stop_name']} -> {t_obj['to_stop_name']})"
+                )
+
+            legs_out.append({
+                "type":           "walk",
+                "direction":      "to_destination",
+                "distance_km":    w2["dist_km"],
+                "walk_minutes":   max(1, int(round(w2["walk_secs"] / 60.0))) if w2["dist_km"] > 0.02 else 0,
+                "from_stop_id":   last_sid,
+                "from_stop_name": w2["stop_name"],
+            })
+            summary_parts.append(f"Walk {w2['dist_km']:.2f} km to destination")
+
+            start_total_secs = transit_legs[0]["_dep_secs"] - w1["walk_secs"]
+            end_total_secs = transit_legs[-1]["_arr_secs"] + w2["walk_secs"]
+            return {
+                "transfers":              len(transit_legs) - 1,
+                "departure_time":         _secs_to_hhmm(start_total_secs),
+                "arrival_time":           _secs_to_hhmm(end_total_secs),
+                "total_duration_minutes": max(1, int(round((end_total_secs - start_total_secs) / 60.0))),
+                "total_walk_km":          round(total_walk_km, 2),
+                "summary":                " -> ".join(summary_parts),
+                "legs":                   legs_out,
+                "_sort_arr":              end_total_secs,
+                "_sort_dur":              end_total_secs - start_total_secs,
+                "_sig":                   tuple(tl["route_id"] for tl in transit_legs),
+            }
+
+        itineraries: list[dict] = []
+
+        # ── 1. Direct journeys (0 transfers) ─────────────────────────────────
+        for d in _plan_direct_legs(conn, orig_ids, dest_ids, active_set, from_secs, window_secs=14400, limit=limit * 4):
+            itineraries.append(_build_itinerary([d], []))
+
+        # ── 2. Hub-anchored 1-transfer & 2-transfer (Bus -> Train -> Bus) ────
+        if max_transfers >= 1:
+            hub_search_km = max(15.0, min(60.0, direct_air_km * 0.4)) if direct_air_km > 10.0 else 12.0
+            hubs_a = _plan_nearby_hubs(conn, grid, from_lat, from_lon, search_km=hub_search_km, max_hubs=4)
+            hubs_b = _plan_nearby_hubs(conn, grid, to_lat, to_lon, search_km=hub_search_km, max_hubs=4)
+
+            # 2a. 1-transfer via a single shared hub (e.g. Bus -> Bus or Bus -> Train)
+            shared_hubs = []
+            seen_hids: set[str] = set()
+            for h in hubs_a + hubs_b:
+                if h["hub_id"] not in seen_hids:
+                    seen_hids.add(h["hub_id"])
+                    shared_hubs.append(h)
+
+            for h in shared_hubs[:4]:
+                h_ids = h["stop_ids"]
+                leg1_list = _plan_direct_legs(conn, orig_ids, h_ids, active_set, from_secs, window_secs=10800, limit=6)
+                for l1 in leg1_list[:3]:
+                    min_dep2 = l1["_arr_secs"] + min_transfer_seconds
+                    leg2_list = _plan_direct_legs(
+                        conn, h_ids, dest_ids, active_set, min_dep2, window_secs=max_transfer_wait_seconds, limit=4
+                    )
+                    for l2 in leg2_list[:2]:
+                        if l2["route_id"] == l1["route_id"]:
+                            continue
+                        itineraries.append(_build_itinerary([l1, l2], [h["hub_name"]]))
+
+            # 2b. 2-transfer hub-to-hub (Walk -> Bus -> H1 -> Train -> H2 -> Bus -> Walk)
+            if max_transfers >= 2 and hubs_a and hubs_b:
+                for ha in hubs_a[:3]:
+                    ha_ids = ha["stop_ids"]
+                    # Leg 1: A -> H1 (skip if H1 is already within origin_stops)
+                    ha_in_orig = any(sid in orig_map for sid in ha_ids)
+                    leg1_opts = _plan_direct_legs(conn, orig_ids, ha_ids, active_set, from_secs, window_secs=10800, limit=4)
+
+                    for hb in hubs_b[:3]:
+                        if hb["hub_id"] == ha["hub_id"]:
+                            continue
+                        hb_ids = hb["stop_ids"]
+                        hb_in_dest = any(sid in dest_map for sid in hb_ids)
+
+                        # Case i: Walk -> Bus (A->H1) -> Train (H1->H2) -> Bus (H2->B) -> Walk
+                        for l1 in leg1_opts[:2]:
+                            min_dep2 = l1["_arr_secs"] + min_transfer_seconds
+                            leg2_opts = _plan_direct_legs(
+                                conn, ha_ids, hb_ids, active_set, min_dep2, window_secs=max_transfer_wait_seconds, limit=4
+                            )
+                            for l2 in leg2_opts[:2]:
+                                if l2["route_id"] == l1["route_id"]:
+                                    continue
+                                if hb_in_dest:
+                                    itineraries.append(_build_itinerary([l1, l2], [ha["hub_name"]]))
+                                min_dep3 = l2["_arr_secs"] + min_transfer_seconds
+                                leg3_opts = _plan_direct_legs(
+                                    conn, hb_ids, dest_ids, active_set, min_dep3, window_secs=max_transfer_wait_seconds, limit=3
+                                )
+                                for l3 in leg3_opts[:2]:
+                                    if l3["route_id"] == l2["route_id"]:
+                                        continue
+                                    itineraries.append(_build_itinerary([l1, l2, l3], [ha["hub_name"], hb["hub_name"]]))
+
+                        # Case ii: H1 is walkable from A -> Walk -> Train (H1->H2) -> Bus (H2->B) -> Walk
+                        if ha_in_orig:
+                            leg2_opts = _plan_direct_legs(
+                                conn, ha_ids, hb_ids, active_set, from_secs, window_secs=14400, limit=4
+                            )
+                            for l2 in leg2_opts[:2]:
+                                min_dep3 = l2["_arr_secs"] + min_transfer_seconds
+                                leg3_opts = _plan_direct_legs(
+                                    conn, hb_ids, dest_ids, active_set, min_dep3, window_secs=max_transfer_wait_seconds, limit=3
+                                )
+                                for l3 in leg3_opts[:2]:
+                                    if l3["route_id"] == l2["route_id"]:
+                                        continue
+                                    itineraries.append(_build_itinerary([l2, l3], [hb["hub_name"]]))
+
+    # Sort by earliest door-to-door arrival, then shortest duration; deduplicate by route sequence
+    itineraries.sort(key=lambda x: (x["_sort_arr"], x["_sort_dur"], x["transfers"]))
+    final_journeys: list[dict] = []
+    seen_sigs: set[tuple] = set()
+    for it in itineraries:
+        sig = it.pop("_sig")
+        it.pop("_sort_arr", None)
+        it.pop("_sort_dur", None)
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        final_journeys.append(it)
+        if len(final_journeys) >= limit:
+            break
+
+    return {
+        "from": {"lat": from_lat, "lon": from_lon},
+        "to": {"lat": to_lat, "lon": to_lon},
+        "direct_distance_km": direct_air_km,
+        "database": db_path.name,
+        "date": on_date.isoformat(),
+        "depart_after": _secs_to_hhmm(from_secs),
+        "count": len(final_journeys),
+        "journeys": final_journeys,
+    }
+
+
 # ── Stop Detail ───────────────────────────────────────────────────────────────
 
 @app.get("/api/stops/{stop_id}")
