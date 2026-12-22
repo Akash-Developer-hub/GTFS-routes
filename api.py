@@ -1692,16 +1692,46 @@ def _find_db_for_coords(lat: float, lon: float, region: Optional[str] = None) ->
                 matched.append((Path(reg["database_path"]), reg))
 
     if matched:
-        # If multiple databases cover the point, prefer the more comprehensive transit network (more stops),
-        # with secondary tie-breaker distance to bounding box center.
-        def _rank(item):
+        if len(matched) == 1:
+            return matched[0]
+
+        # Multiple databases have overlapping bounding boxes (e.g. France's bbox
+        # spans overseas territories across half the globe and encloses other
+        # European countries). Order by smallest bbox area first, then verify
+        # which DB actually has a stop near (lat, lon) via the lat/lon index.
+        def _area_rank(item):
             b = item[1].get("bbox")
+            area = max(0.0, (b["max_lat"] - b["min_lat"]) * (b["max_lon"] - b["min_lon"]))
             c_lat = (b["min_lat"] + b["max_lat"]) / 2.0
             c_lon = (b["min_lon"] + b["max_lon"]) / 2.0
             dist_sq = (lat - c_lat) ** 2 + (lon - c_lon) ** 2
-            stop_count = item[1].get("stats", {}).get("stops", 0)
-            return (-stop_count, dist_sq)
-        return min(matched, key=_rank)
+            return (area, dist_sq)
+
+        ordered = sorted(matched, key=_area_rank)
+        best_db = None
+        best_count = 0
+        for db_p, reg in ordered:
+            try:
+                with _open_db(db_p) as conn:
+                    cnt = conn.execute(
+                        """
+                        SELECT COUNT(*) FROM (
+                            SELECT 1 FROM stops
+                            WHERE CAST(stop_lat AS REAL) BETWEEN ? AND ?
+                              AND CAST(stop_lon AS REAL) BETWEEN ? AND ?
+                            LIMIT 50
+                        )
+                        """,
+                        (lat - 0.05, lat + 0.05, lon - 0.05, lon + 0.05),
+                    ).fetchone()[0]
+                    if cnt > best_count:
+                        best_count = cnt
+                        best_db = (db_p, reg)
+                        if cnt >= 50:
+                            return best_db
+            except Exception:
+                continue
+        return best_db or ordered[0]
 
     # If no database strictly contains (lat, lon), return the closest database by center
     valid_with_bbox = [(Path(r["database_path"]), r) for r in regions if r.get("bbox")]
