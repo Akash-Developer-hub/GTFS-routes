@@ -68,8 +68,15 @@ class ResponseEnvelope(BaseModel, Generic[T]):
     success: bool = True
     feed: str
     health: HealthState
+    updated_at: Optional[str] = None
     metadata: FeedMetadata
     data: T
+
+    def __init__(self, **data: Any):
+        if data.get("updated_at") is None and isinstance(data.get("metadata"), FeedMetadata):
+            meta: FeedMetadata = data["metadata"]
+            data["updated_at"] = meta.last_success or meta.fetched_at
+        super().__init__(**data)
 
 
 # ── Sub-components ────────────────────────────────────────────────────────────
@@ -127,6 +134,7 @@ class TripUpdate(BaseModel):
     schedule_relationship: Optional[str] = "SCHEDULED"
     vehicle: Optional[VehicleDescriptor] = None
     timestamp: Optional[int] = None
+    updated_at: Optional[str] = None
     delay: Optional[int] = None
     stop_time_updates: List[StopTimeUpdate] = Field(default_factory=list)
     bus_type: Optional[str] = None
@@ -148,6 +156,7 @@ class VehiclePosition(BaseModel):
     stop_id: Optional[str] = None
     current_status: Optional[str] = None
     timestamp: Optional[int] = None
+    updated_at: Optional[str] = None
     congestion_level: Optional[str] = None
     occupancy_status: Optional[str] = None
     bus_type: Optional[str] = None
@@ -165,6 +174,7 @@ class Alert(BaseModel):
     header_text: Optional[str] = None
     description_text: Optional[str] = None
     severity_level: Optional[str] = "UNKNOWN_SEVERITY"
+    updated_at: Optional[str] = None
     feed_source: Optional[str] = None
 
 

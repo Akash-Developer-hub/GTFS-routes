@@ -374,6 +374,15 @@ _MTC_BUS_TYPE_MAP = {
 }
 
 
+def _epoch_to_iso(ts: Optional[int]) -> Optional[str]:
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(int(ts), tz=timezone.utc).isoformat()
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
 def _extract_bus_type(trip_id: Optional[str], feed_source: str) -> Optional[str]:
     """Derive MTC bus service tier from trip_id ('<seq>-<CODE>-<UP|DOWN>-<id>')."""
     if not trip_id or "mtc" not in (feed_source or "").lower():
@@ -443,6 +452,7 @@ def _parse_trip_update(entity, feed_source: str) -> Dict[str, Any]:
             "schedule_relationship": _SCHEDULE_RELATIONSHIP_MAP.get(stu.schedule_relationship, "SCHEDULED"),
         })
 
+    ts = tu.timestamp if tu.HasField("timestamp") else None
     return {
         "entity_id": entity.id,
         "is_deleted": getattr(entity, "is_deleted", False),
@@ -453,7 +463,8 @@ def _parse_trip_update(entity, feed_source: str) -> Dict[str, Any]:
         "start_date": trip_desc["start_date"],
         "schedule_relationship": trip_desc["schedule_relationship"],
         "vehicle": vehicle_desc,
-        "timestamp": tu.timestamp if tu.HasField("timestamp") else None,
+        "timestamp": ts,
+        "updated_at": _epoch_to_iso(ts) or datetime.now(timezone.utc).isoformat(),
         "delay": tu.delay if tu.HasField("delay") else None,
         "stop_time_updates": stop_time_updates,
         "bus_type": _extract_bus_type(trip_desc["trip_id"], feed_source),
@@ -467,6 +478,7 @@ def _parse_vehicle_position(entity, feed_source: str) -> Dict[str, Any]:
     t_desc = vp.trip if (vp and vp.HasField("trip")) else None
     pos = vp.position if (vp and vp.HasField("position")) else None
 
+    ts = vp.timestamp if (vp and vp.HasField("timestamp")) else None
     trip_id = t_desc.trip_id if (t_desc and t_desc.HasField("trip_id")) else None
     return {
         "entity_id": entity.id,
@@ -493,7 +505,8 @@ def _parse_vehicle_position(entity, feed_source: str) -> Dict[str, Any]:
             if (vp and vp.HasField("current_status"))
             else None
         ),
-        "timestamp": vp.timestamp if (vp and vp.HasField("timestamp")) else None,
+        "timestamp": ts,
+        "updated_at": _epoch_to_iso(ts) or datetime.now(timezone.utc).isoformat(),
         "congestion_level": (
             _CONGESTION_LEVEL_MAP.get(vp.congestion_level, "UNKNOWN_CONGESTION_LEVEL")
             if (vp and vp.HasField("congestion_level"))
@@ -563,6 +576,7 @@ def _parse_alert(entity, feed_source: str) -> Dict[str, Any]:
             if al.HasField("severity_level")
             else "UNKNOWN_SEVERITY"
         ),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
         "feed_source": feed_source,
     }
 
@@ -847,6 +861,7 @@ class RealtimePoller:
                     cfg._consecutive_429 = 0
                     meta.error_count = 0
                     meta.last_error = None
+                    meta.fetched_at = now_iso
                     meta.last_success = now_iso
                     meta.health_state = HealthState.HEALTHY
                     meta.cache_age_seconds = 0.0
@@ -897,6 +912,7 @@ class RealtimePoller:
 
                     # Update metadata
                     meta.incrementality = inc
+                    meta.fetched_at = now_iso
                     meta.last_success = now_iso
                     meta.error_count = 0
                     meta.last_error = None

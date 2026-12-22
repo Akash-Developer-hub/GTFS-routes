@@ -4351,24 +4351,6 @@ def all_routes(
         where_clauses.append("CAST(r.route_type AS INTEGER) = ?")
         params.append(int(route_type))
 
-    if q and q.strip():
-        term = f"%{q.strip()}%"
-        # Match route name OR any headsign belonging to this route
-        where_clauses.append(
-            """(
-                 r.route_short_name LIKE ? COLLATE NOCASE
-              OR r.route_long_name  LIKE ? COLLATE NOCASE
-              OR EXISTS (
-                     SELECT 1 FROM trips t2
-                     WHERE t2.route_id = r.route_id
-                       AND t2.trip_headsign LIKE ? COLLATE NOCASE
-                 )
-            )"""
-        )
-        params.extend([term, term, term])
-
-    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
-
     selected_region = regionId or region_id or region
     if selected_region and str(selected_region).strip():
         db_path, _ = _resolve_region_db(str(selected_region).strip())
@@ -4386,6 +4368,9 @@ def all_routes(
     selected_sub_region = subRegionId or subRegion or sub_region_id or sub_region
     selected_sub_region_str = str(selected_sub_region).strip() if selected_sub_region and str(selected_sub_region).strip() else ""
 
+    through_stops_map: dict[str, list[str]] = {}
+    q_clean = q.strip() if (q and not hasattr(q, "default") and q.strip()) else None
+
     with _open_db(db_path) as conn:
         sr_filter = _resolve_sub_region_filter(conn, selected_sub_region_str) if selected_sub_region_str else None
         if sr_filter is not None:
@@ -4402,7 +4387,70 @@ def all_routes(
                 ph_sr = ",".join("?" * len(vals))
                 where_clauses.append(f"r.agency_id IN ({ph_sr})")
                 params.extend(vals)
-            where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+        if q_clean:
+            term = f"%{q_clean}%"
+            # Find routes passing through any stop whose name/code matches q
+            has_stop_routes = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_routes'"
+            ).fetchone() is not None
+            if has_stop_routes:
+                stop_route_rows = conn.execute(
+                    """
+                    SELECT DISTINCT sr.route_id, s.stop_name
+                    FROM stops s
+                    JOIN stop_routes sr ON sr.stop_id = s.stop_id
+                    WHERE s.stop_name LIKE ? COLLATE NOCASE
+                       OR s.stop_code LIKE ? COLLATE NOCASE
+                    """,
+                    (term, term),
+                ).fetchall()
+            else:
+                stop_route_rows = conn.execute(
+                    """
+                    SELECT DISTINCT t.route_id, s.stop_name
+                    FROM stops s
+                    JOIN stop_times st ON st.stop_id = s.stop_id
+                    JOIN trips      t  ON t.trip_id  = st.trip_id
+                    WHERE s.stop_name LIKE ? COLLATE NOCASE
+                       OR s.stop_code LIKE ? COLLATE NOCASE
+                    """,
+                    (term, term),
+                ).fetchall()
+
+            for sr_r in stop_route_rows:
+                rid_m = sr_r["route_id"]
+                sname = sr_r["stop_name"]
+                if rid_m and sname:
+                    lst = through_stops_map.setdefault(rid_m, [])
+                    if sname not in lst:
+                        lst.append(sname)
+
+            stop_route_clause = ""
+            if through_stops_map:
+                conn.execute("CREATE TEMP TABLE IF NOT EXISTS _tmp_q_stop_routes (route_id TEXT PRIMARY KEY)")
+                conn.execute("DELETE FROM _tmp_q_stop_routes")
+                conn.executemany(
+                    "INSERT OR IGNORE INTO _tmp_q_stop_routes (route_id) VALUES (?)",
+                    [(rid_m,) for rid_m in through_stops_map.keys()],
+                )
+                stop_route_clause = "\n              OR r.route_id IN (SELECT route_id FROM _tmp_q_stop_routes)"
+
+            # Match route name, headsign, OR any stop the route passes through
+            where_clauses.append(
+                f"""(
+                     r.route_short_name LIKE ? COLLATE NOCASE
+                  OR r.route_long_name  LIKE ? COLLATE NOCASE
+                  OR EXISTS (
+                         SELECT 1 FROM trips t2
+                         WHERE t2.route_id = r.route_id
+                           AND t2.trip_headsign LIKE ? COLLATE NOCASE
+                     ){stop_route_clause}
+                )"""
+            )
+            params.extend([term, term, term])
+
+        where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
         can_cache_routes = not (q and q.strip())
         cache_key = (
@@ -4693,7 +4741,7 @@ def all_routes(
         # "<first stop> → <last stop>" so the route is readable.
         if not (long_name or "").strip() and start_name and end_name:
             long_name = f"{start_name} → {end_name}"
-        routes_list.append({
+        route_obj = {
             "route_id":         r["route_id"],
             "route_short_name": r["route_short_name"],
             "route_long_name":  long_name,
@@ -4711,7 +4759,10 @@ def all_routes(
             "stop_count":       stats.get("stop_count", 0),
             "trip_count":       stats.get("trip_count", 0),
             "trips_today":      stats.get("trips_today", 0),
-        })
+        }
+        if q_clean:
+            route_obj["through"] = through_stops_map.get(rid, [])
+        routes_list.append(route_obj)
 
     return {
         "total":  total,
