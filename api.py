@@ -4241,6 +4241,84 @@ def _translated_trip_fields(trip_dict: dict, trip_tr: dict[str, str], lang: str)
 
 # ── Stop routes ───────────────────────────────────────────────────────────────
 
+_TRANSIT_SEARCH_SYNONYMS: tuple[tuple[str, ...], ...] = (
+    ("junction", "jn", "jct"),
+    ("station", "stn"),
+    ("central", "ctrl", "cntl"),
+    ("terminus", "terminal", "trml", "term"),
+    ("cantonment", "cantt", "cant"),
+    ("road", "rd"),
+    ("street", "st"),
+    ("avenue", "ave"),
+    ("square", "sq"),
+    ("nagar", "ngr"),
+    ("airport", "apt"),
+    ("international", "intl"),
+    ("university", "univ"),
+    ("hospital", "hosp"),
+    ("market", "mkt"),
+    ("colony", "cly"),
+    ("bridge", "brg"),
+    ("hauptbahnhof", "hbf"),
+    ("bahnhof", "bf"),
+    ("centraal", "cs"),
+)
+
+_TRANSIT_SYNONYM_MAP: dict[str, tuple[str, ...]] = {
+    word: group
+    for group in _TRANSIT_SEARCH_SYNONYMS
+    for word in group
+}
+
+
+def _expand_search_terms(q: str, max_variants: int = 8) -> list[str]:
+    """
+    Expand common transit abbreviations bidirectionally so searches like
+    'coimbatore junction' match 'Coimbatore Jn' (and vice versa).
+    """
+    cleaned = " ".join(q.strip().split())
+    if not cleaned:
+        return []
+    tokens = cleaned.split(" ")
+    norm_tokens = [t.rstrip(".").lower() for t in tokens]
+
+    variants: list[str] = [cleaned]
+    seen: set[str] = {cleaned.lower()}
+
+    norm_joined = " ".join(norm_tokens)
+    if norm_joined and norm_joined not in seen:
+        seen.add(norm_joined)
+        variants.append(norm_joined)
+
+    # Single-token synonym substitutions (covers e.g. "coimbatore junction" -> "coimbatore jn")
+    for idx, tok in enumerate(norm_tokens):
+        syns = _TRANSIT_SYNONYM_MAP.get(tok)
+        if not syns:
+            continue
+        for alt in syns:
+            if alt == tok:
+                continue
+            cand = " ".join(norm_tokens[:idx] + [alt] + norm_tokens[idx + 1:])
+            if cand not in seen:
+                seen.add(cand)
+                variants.append(cand)
+                if len(variants) >= max_variants:
+                    return variants
+
+    return variants
+
+
+def _build_like_or(columns: list[str], terms: list[str]) -> tuple[str, list[str]]:
+    """Build a parameterized SQL OR clause matching any column against any expanded term."""
+    clauses: list[str] = []
+    params: list[str] = []
+    for col in columns:
+        for t in terms:
+            clauses.append(f"{col} LIKE ? COLLATE NOCASE")
+            params.append(f"%{t}%")
+    return "(" + " OR ".join(clauses) + ")", params
+
+
 @app.get("/api/routes")
 def all_routes(
     q:      Optional[str] = Query(default=None, description="Search by route name or headsign (case-insensitive substring)"),
@@ -4419,33 +4497,32 @@ def all_routes(
                 params.extend(vals)
 
         if q_clean:
-            term = f"%{q_clean}%"
-            # Find routes passing through any stop whose name/code matches q
+            q_terms = _expand_search_terms(q_clean)
+            stop_like_sql, stop_like_params = _build_like_or(["s.stop_name", "s.stop_code"], q_terms)
+            # Find routes passing through any stop whose name/code matches q (or its transit abbreviations)
             has_stop_routes = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_routes'"
             ).fetchone() is not None
             if has_stop_routes:
                 stop_route_rows = conn.execute(
-                    """
+                    f"""
                     SELECT DISTINCT sr.route_id, s.stop_name
                     FROM stops s
                     JOIN stop_routes sr ON sr.stop_id = s.stop_id
-                    WHERE s.stop_name LIKE ? COLLATE NOCASE
-                       OR s.stop_code LIKE ? COLLATE NOCASE
+                    WHERE {stop_like_sql}
                     """,
-                    (term, term),
+                    stop_like_params,
                 ).fetchall()
             else:
                 stop_route_rows = conn.execute(
-                    """
+                    f"""
                     SELECT DISTINCT t.route_id, s.stop_name
                     FROM stops s
                     JOIN stop_times st ON st.stop_id = s.stop_id
                     JOIN trips      t  ON t.trip_id  = st.trip_id
-                    WHERE s.stop_name LIKE ? COLLATE NOCASE
-                       OR s.stop_code LIKE ? COLLATE NOCASE
+                    WHERE {stop_like_sql}
                     """,
-                    (term, term),
+                    stop_like_params,
                 ).fetchall()
 
             for sr_r in stop_route_rows:
@@ -4466,19 +4543,22 @@ def all_routes(
                 )
                 stop_route_clause = "\n              OR r.route_id IN (SELECT route_id FROM _tmp_q_stop_routes)"
 
+            route_like_sql, route_like_params = _build_like_or(["r.route_short_name", "r.route_long_name"], q_terms)
+            hs_like_sql, hs_like_params = _build_like_or(["t2.trip_headsign"], q_terms)
+
             # Match route name, headsign, OR any stop the route passes through
             where_clauses.append(
                 f"""(
-                     r.route_short_name LIKE ? COLLATE NOCASE
-                  OR r.route_long_name  LIKE ? COLLATE NOCASE
+                     {route_like_sql}
                   OR EXISTS (
                          SELECT 1 FROM trips t2
                          WHERE t2.route_id = r.route_id
-                           AND t2.trip_headsign LIKE ? COLLATE NOCASE
+                           AND {hs_like_sql}
                      ){stop_route_clause}
                 )"""
             )
-            params.extend([term, term, term])
+            params.extend(route_like_params)
+            params.extend(hs_like_params)
 
         where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
@@ -7338,12 +7418,10 @@ def routes_running(
             route_where = [f"r.route_type IN ({type_placeholders})"]
             route_params = [*types]
             if q and q.strip():
-                term = f"%{q.strip()}%"
-                route_where.append(
-                    "(r.route_short_name LIKE ? COLLATE NOCASE "
-                    " OR r.route_long_name LIKE ? COLLATE NOCASE)"
-                )
-                route_params.extend([term, term])
+                q_terms = _expand_search_terms(q)
+                r_like_sql, r_like_params = _build_like_or(["r.route_short_name", "r.route_long_name"], q_terms)
+                route_where.append(r_like_sql)
+                route_params.extend(r_like_params)
 
             routes = conn.execute(
                 f"""
