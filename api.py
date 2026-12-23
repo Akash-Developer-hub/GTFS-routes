@@ -4244,7 +4244,7 @@ def _translated_trip_fields(trip_dict: dict, trip_tr: dict[str, str], lang: str)
 _TRANSIT_SEARCH_SYNONYMS: tuple[tuple[str, ...], ...] = (
     ("junction", "jn", "jct"),
     ("station", "stn"),
-    ("central", "ctrl", "cntl"),
+    ("central", "ctrl", "cntl", "ctl"),
     ("terminus", "terminal", "trml", "term"),
     ("cantonment", "cantt", "cant"),
     ("road", "rd"),
@@ -4262,6 +4262,7 @@ _TRANSIT_SEARCH_SYNONYMS: tuple[tuple[str, ...], ...] = (
     ("hauptbahnhof", "hbf"),
     ("bahnhof", "bf"),
     ("centraal", "cs"),
+    ("mgr", "m.g.r"),
 )
 
 _TRANSIT_SYNONYM_MAP: dict[str, tuple[str, ...]] = {
@@ -4271,52 +4272,42 @@ _TRANSIT_SYNONYM_MAP: dict[str, tuple[str, ...]] = {
 }
 
 
-def _expand_search_terms(q: str, max_variants: int = 8) -> list[str]:
-    """
-    Expand common transit abbreviations bidirectionally so searches like
-    'coimbatore junction' match 'Coimbatore Jn' (and vice versa).
-    """
+def _tokenize_search_query(q: str, max_tokens: int = 6) -> list[str]:
+    """Split search query into clean lowercase tokens (stripping edge punctuation)."""
     cleaned = " ".join(q.strip().split())
     if not cleaned:
         return []
-    tokens = cleaned.split(" ")
-    norm_tokens = [t.rstrip(".").lower() for t in tokens]
-
-    variants: list[str] = [cleaned]
-    seen: set[str] = {cleaned.lower()}
-
-    norm_joined = " ".join(norm_tokens)
-    if norm_joined and norm_joined not in seen:
-        seen.add(norm_joined)
-        variants.append(norm_joined)
-
-    # Single-token synonym substitutions (covers e.g. "coimbatore junction" -> "coimbatore jn")
-    for idx, tok in enumerate(norm_tokens):
-        syns = _TRANSIT_SYNONYM_MAP.get(tok)
-        if not syns:
-            continue
-        for alt in syns:
-            if alt == tok:
-                continue
-            cand = " ".join(norm_tokens[:idx] + [alt] + norm_tokens[idx + 1:])
-            if cand not in seen:
-                seen.add(cand)
-                variants.append(cand)
-                if len(variants) >= max_variants:
-                    return variants
-
-    return variants
+    tokens: list[str] = []
+    for raw in cleaned.split(" "):
+        tok = raw.strip(".,;:()[]{}").lower()
+        if tok and tok not in tokens:
+            tokens.append(tok)
+            if len(tokens) >= max_tokens:
+                break
+    return tokens
 
 
-def _build_like_or(columns: list[str], terms: list[str]) -> tuple[str, list[str]]:
-    """Build a parameterized SQL OR clause matching any column against any expanded term."""
-    clauses: list[str] = []
+def _build_token_like_sql(columns: list[str], q: str) -> tuple[str, list[str]]:
+    """
+    Build a parameterized SQL clause where EVERY token in *q* must match at least
+    one column (expanding common transit abbreviations like junction<->jn, central<->ctl,
+    mgr<->m.g.r). Allows non-contiguous word matches such as 'mgr central' matching
+    'MGR Chennai Central' or 'MGR CHENNAI CTL'.
+    """
+    tokens = _tokenize_search_query(q)
+    if not tokens:
+        return "1 = 1", []
+    token_clauses: list[str] = []
     params: list[str] = []
-    for col in columns:
-        for t in terms:
-            clauses.append(f"{col} LIKE ? COLLATE NOCASE")
-            params.append(f"%{t}%")
-    return "(" + " OR ".join(clauses) + ")", params
+    for tok in tokens:
+        syns = _TRANSIT_SYNONYM_MAP.get(tok, (tok,))
+        or_parts: list[str] = []
+        for col in columns:
+            for alt in syns:
+                or_parts.append(f"{col} LIKE ? COLLATE NOCASE")
+                params.append(f"%{alt}%")
+        token_clauses.append("(" + " OR ".join(or_parts) + ")")
+    return "(" + " AND ".join(token_clauses) + ")", params
 
 
 @app.get("/api/routes")
@@ -4497,9 +4488,8 @@ def all_routes(
                 params.extend(vals)
 
         if q_clean:
-            q_terms = _expand_search_terms(q_clean)
-            stop_like_sql, stop_like_params = _build_like_or(["s.stop_name", "s.stop_code"], q_terms)
-            # Find routes passing through any stop whose name/code matches q (or its transit abbreviations)
+            stop_like_sql, stop_like_params = _build_token_like_sql(["s.stop_name", "s.stop_code"], q_clean)
+            # Find routes passing through any stop whose name/code matches q (token-AND + transit abbreviations)
             has_stop_routes = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_routes'"
             ).fetchone() is not None
@@ -4543,8 +4533,8 @@ def all_routes(
                 )
                 stop_route_clause = "\n              OR r.route_id IN (SELECT route_id FROM _tmp_q_stop_routes)"
 
-            route_like_sql, route_like_params = _build_like_or(["r.route_short_name", "r.route_long_name"], q_terms)
-            hs_like_sql, hs_like_params = _build_like_or(["t2.trip_headsign"], q_terms)
+            route_like_sql, route_like_params = _build_token_like_sql(["r.route_short_name", "r.route_long_name"], q_clean)
+            hs_like_sql, hs_like_params = _build_token_like_sql(["t2.trip_headsign"], q_clean)
 
             # Match route name, headsign, OR any stop the route passes through
             where_clauses.append(
@@ -7418,8 +7408,7 @@ def routes_running(
             route_where = [f"r.route_type IN ({type_placeholders})"]
             route_params = [*types]
             if q and q.strip():
-                q_terms = _expand_search_terms(q)
-                r_like_sql, r_like_params = _build_like_or(["r.route_short_name", "r.route_long_name"], q_terms)
+                r_like_sql, r_like_params = _build_token_like_sql(["r.route_short_name", "r.route_long_name"], q)
                 route_where.append(r_like_sql)
                 route_params.extend(r_like_params)
 
