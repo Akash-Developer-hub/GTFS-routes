@@ -296,7 +296,20 @@ def get_feed_configs(feeds_file: Optional[Path] = None) -> List[FeedConfig]:
 FEED_CONFIGS = get_feed_configs()
 
 
-_SCHEDULE_RELATIONSHIP_MAP = {
+# TripDescriptor and StopTimeUpdate use *different* ScheduleRelationship enums
+# (e.g. 3 is CANCELED for a trip but UNSCHEDULED for a stop), so map them separately.
+_TRIP_SCHEDULE_RELATIONSHIP_MAP = {
+    0: "SCHEDULED",
+    1: "ADDED",
+    2: "UNSCHEDULED",
+    3: "CANCELED",
+    5: "REPLACEMENT",
+    6: "DUPLICATED",
+    7: "DELETED",
+    8: "NEW",
+}
+
+_STOP_SCHEDULE_RELATIONSHIP_MAP = {
     0: "SCHEDULED",
     1: "SKIPPED",
     2: "NO_DATA",
@@ -405,7 +418,7 @@ def _parse_trip_update(entity, feed_source: str) -> Dict[str, Any]:
         "start_time": trip.start_time if (trip and trip.HasField("start_time")) else None,
         "start_date": trip.start_date if (trip and trip.HasField("start_date")) else None,
         "schedule_relationship": (
-            _SCHEDULE_RELATIONSHIP_MAP.get(trip.schedule_relationship, "SCHEDULED")
+            _TRIP_SCHEDULE_RELATIONSHIP_MAP.get(trip.schedule_relationship, f"UNKNOWN_{trip.schedule_relationship}")
             if (trip and trip.HasField("schedule_relationship"))
             else "SCHEDULED"
         ),
@@ -449,7 +462,7 @@ def _parse_trip_update(entity, feed_source: str) -> Dict[str, Any]:
             "stop_id": stu.stop_id if stu.HasField("stop_id") else None,
             "arrival": arr,
             "departure": dep,
-            "schedule_relationship": _SCHEDULE_RELATIONSHIP_MAP.get(stu.schedule_relationship, "SCHEDULED"),
+            "schedule_relationship": _STOP_SCHEDULE_RELATIONSHIP_MAP.get(stu.schedule_relationship, f"UNKNOWN_{stu.schedule_relationship}"),
         })
 
     ts = tu.timestamp if tu.HasField("timestamp") else None

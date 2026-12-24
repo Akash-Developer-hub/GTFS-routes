@@ -24,6 +24,8 @@ class ScheduleRelationship(str, Enum):
     ADDED = "ADDED"
     UNSCHEDULED = "UNSCHEDULED"
     CANCELED = "CANCELED"
+    REPLACEMENT = "REPLACEMENT"
+    NEW = "NEW"
     DUPLICATED = "DUPLICATED"
     DELETED = "DELETED"
     SKIPPED = "SKIPPED"
