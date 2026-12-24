@@ -115,6 +115,22 @@ def _apply_prefix_to_item(item: Dict[str, Any], pref: Optional[str]) -> Dict[str
     return out
 
 
+def _entity_kind(item: Dict[str, Any]) -> Optional[str]:
+    """Classify a cached entity by its own fields, not by the feed name it came from:
+    one GTFS-RT feed may mix trip updates, vehicle positions and alerts."""
+    if "alert_id" in item:
+        return "alert"
+    if "position" in item or "vehicle_id" in item:
+        return "vehicle"
+    if "stop_time_updates" in item or "trip_id" in item:
+        return "trip_update"
+    return None
+
+
+def _kinds_of(entities) -> List[str]:
+    return sorted({k for k in map(_entity_kind, entities) if k})
+
+
 def _first_match(index: Dict[str, Any], ids: List[str]):
     for i in ids:
         hit = index.get(i)
@@ -320,7 +336,7 @@ class MemoryCacheStore(CacheStore):
                     new_map[eid] = e
 
         feed_idx = MemoryCacheStore._build_single_feed_indices(feed_name, new_map)
-        return new_map, feed_idx
+        return new_map, feed_idx, _kinds_of(new_map.values())
 
     async def update_snapshot(
         self,
@@ -341,7 +357,7 @@ class MemoryCacheStore(CacheStore):
             current_feed = self._feeds.get(feed_name, {})
 
         # Offload dict construction and index building to worker thread
-        new_map, feed_idx = await asyncio.to_thread(
+        new_map, feed_idx, kinds = await asyncio.to_thread(
             self._process_snapshot_worker,
             feed_name,
             entities,
@@ -353,6 +369,7 @@ class MemoryCacheStore(CacheStore):
             self._feeds[feed_name] = new_map
             self._feed_indices[feed_name] = feed_idx
             metadata.entity_count = len(new_map)
+            metadata.entity_kinds = kinds
             self._metadata[feed_name] = metadata
 
     async def get_feed_names(self) -> List[str]:
@@ -394,11 +411,12 @@ class MemoryCacheStore(CacheStore):
                     if not item:
                         continue
                     norm = _apply_prefix_to_item(item, pref)
-                    if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
+                    kind = _entity_kind(item)
+                    if kind == "trip_update":
                         res.trip_updates.append(TripUpdate(**norm))
-                    elif feed_name == "vehicle_positions" or "vehicle" in feed_name:
+                    elif kind == "vehicle":
                         res.vehicles.append(VehiclePosition(**norm))
-                    elif feed_name == "alerts" or "alert" in feed_name:
+                    elif kind == "alert":
                         res.alerts.append(Alert(**norm))
         return res
 
@@ -418,9 +436,10 @@ class MemoryCacheStore(CacheStore):
                     if not item:
                         continue
                     norm = _apply_prefix_to_item(item, pref)
-                    if (feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name) and not res.trip_update:
+                    kind = _entity_kind(item)
+                    if kind == "trip_update" and not res.trip_update:
                         res.trip_update = TripUpdate(**norm)
-                    elif (feed_name == "vehicle_positions" or "vehicle" in feed_name) and not res.vehicle:
+                    elif kind == "vehicle" and not res.vehicle:
                         res.vehicle = VehiclePosition(**norm)
         return res
 
@@ -441,7 +460,8 @@ class MemoryCacheStore(CacheStore):
                     item = feed_items.get(eid)
                     if not item:
                         continue
-                    if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
+                    kind = _entity_kind(item)
+                    if kind == "trip_update":
                         for stu in item.get("stop_time_updates", []):
                             if str(stu.get("stop_id")) in match_sids:
                                 res.upcoming_updates.append({
@@ -456,7 +476,7 @@ class MemoryCacheStore(CacheStore):
                                     "departure": stu.get("departure"),
                                     "schedule_relationship": stu.get("schedule_relationship"),
                                 })
-                    elif feed_name == "alerts" or "alert" in feed_name:
+                    elif kind == "alert":
                         res.alerts.append(Alert(**_apply_prefix_to_item(item, pref)))
         return res
 
@@ -566,6 +586,10 @@ class RedisCacheStore(CacheStore):
                         pipe.hset(active_data_key, eid, json.dumps(e))
 
             metadata.entity_count = len(entities)
+            if not is_differential:
+                metadata.entity_kinds = _kinds_of(entities)
+            elif entities:
+                metadata.entity_kinds = sorted(set(metadata.entity_kinds) | set(_kinds_of(entities)))
             pipe.set(meta_key, metadata.json())
 
             # Update indices
@@ -666,11 +690,12 @@ class RedisCacheStore(CacheStore):
         refs = await self._refs_for("route", rid)
         for feed_name, item in await self._resolve_refs(refs):
             norm = _apply_prefix_to_item(item, _matched_prefix(rid, feed_name))
-            if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
+            kind = _entity_kind(item)
+            if kind == "trip_update":
                 res.trip_updates.append(TripUpdate(**norm))
-            elif feed_name == "vehicle_positions" or "vehicle" in feed_name:
+            elif kind == "vehicle":
                 res.vehicles.append(VehiclePosition(**norm))
-            elif feed_name == "alerts" or "alert" in feed_name:
+            elif kind == "alert":
                 res.alerts.append(Alert(**norm))
         return res
 
@@ -680,9 +705,10 @@ class RedisCacheStore(CacheStore):
         refs = await self._refs_for("trip", tid)
         for feed_name, item in await self._resolve_refs(refs):
             norm = _apply_prefix_to_item(item, _matched_prefix(tid, feed_name))
-            if (feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name) and not res.trip_update:
+            kind = _entity_kind(item)
+            if kind == "trip_update" and not res.trip_update:
                 res.trip_update = TripUpdate(**norm)
-            elif (feed_name == "vehicle_positions" or "vehicle" in feed_name) and not res.vehicle:
+            elif kind == "vehicle" and not res.vehicle:
                 res.vehicle = VehiclePosition(**norm)
         return res
 
@@ -693,7 +719,8 @@ class RedisCacheStore(CacheStore):
         for feed_name, item in await self._resolve_refs(refs):
             match_sids = set(_lookup_ids(sid, feed_name))
             pref = _matched_prefix(sid, feed_name)
-            if feed_name in ("trip_updates", "train_updates") or "trip" in feed_name or "train" in feed_name or "update" in feed_name:
+            kind = _entity_kind(item)
+            if kind == "trip_update":
                 for stu in item.get("stop_time_updates", []):
                     if str(stu.get("stop_id")) in match_sids:
                         res.upcoming_updates.append({
@@ -708,7 +735,7 @@ class RedisCacheStore(CacheStore):
                             "departure": stu.get("departure"),
                             "schedule_relationship": stu.get("schedule_relationship"),
                         })
-            elif feed_name == "alerts" or "alert" in feed_name:
+            elif kind == "alert":
                 res.alerts.append(Alert(**_apply_prefix_to_item(item, pref)))
         return res
 

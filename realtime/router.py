@@ -9,7 +9,7 @@ import time
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from .cache import CacheStore, get_cache_store
+from .cache import CacheStore, _entity_kind, get_cache_store
 from .models import (
     Alert,
     FeedMetadata,
@@ -23,6 +23,25 @@ from .models import (
 )
 
 realtime_router = APIRouter(prefix="/api/realtime", tags=["GTFS-Realtime"])
+
+
+# Name-based guess, used only for feeds whose snapshot hasn't recorded entity_kinds yet.
+_NAME_HINTS = {
+    "trip_update": lambda f: "trip" in f or "train" in f or "update" in f,
+    "vehicle": lambda f: "vehicle" in f,
+    "alert": lambda f: "alert" in f,
+}
+
+
+async def _feeds_with(cache: CacheStore, kind: str) -> List[str]:
+    """Feeds whose cached snapshot holds entities of *kind*. A feed may mix kinds
+    (e.g. a combined gtfsrt.pb with trip updates, vehicles and alerts)."""
+    out = []
+    for f in await cache.get_feed_names():
+        kinds = (await cache.get_metadata(f)).entity_kinds
+        if (kind in kinds) if kinds else _NAME_HINTS[kind](f):
+            out.append(f)
+    return out
 
 
 # ── Health & Diagnostics ──────────────────────────────────────────────────────
@@ -168,8 +187,7 @@ async def get_trip_updates(
     """
     Query cached trip and train updates with filtering.
     """
-    all_known_feeds = await cache.get_feed_names()
-    trip_feed_names = [f for f in all_known_feeds if "trip" in f or "train" in f or "update" in f] or ["trip_updates", "train_updates"]
+    trip_feed_names = await _feeds_with(cache, "trip_update") or ["trip_updates", "train_updates"]
 
     # Fast path if single route requested
     if route_id and not stop_id and not trip_id:
@@ -213,6 +231,8 @@ async def get_trip_updates(
     # Filter
     filtered = []
     for item in all_entities:
+        if _entity_kind(item) != "trip_update":
+            continue
         if route_id and str(item.get("route_id")) != str(route_id):
             continue
         if trip_id and str(item.get("trip_id")) != str(trip_id):
@@ -245,8 +265,7 @@ async def get_vehicle_positions(
     """
     Query cached vehicle GPS positions with optional route, vehicle, and bounding box filters.
     """
-    all_known_feeds = await cache.get_feed_names()
-    veh_feeds = [f for f in all_known_feeds if "vehicle" in f] or ["vehicle_positions"]
+    veh_feeds = await _feeds_with(cache, "vehicle") or ["vehicle_positions"]
     first_feed = veh_feeds[0] if veh_feeds else "vehicle_positions"
 
     if route_id and not bbox and not vehicle_id:
@@ -277,6 +296,8 @@ async def get_vehicle_positions(
 
     filtered = []
     for item in entities:
+        if _entity_kind(item) != "vehicle":
+            continue
         if route_id and str(item.get("route_id")) != str(route_id):
             continue
         if vehicle_id and str(item.get("vehicle_id")) != str(vehicle_id):
@@ -310,8 +331,7 @@ async def get_alerts(
     """
     Query cached service alerts with route and stop filtering.
     """
-    all_known_feeds = await cache.get_feed_names()
-    alert_feeds = [f for f in all_known_feeds if "alert" in f] or ["alerts"]
+    alert_feeds = await _feeds_with(cache, "alert") or ["alerts"]
     first_feed = alert_feeds[0] if alert_feeds else "alerts"
 
     if route_id and not stop_id:
@@ -334,6 +354,8 @@ async def get_alerts(
     filtered = []
 
     for item in entities:
+        if _entity_kind(item) != "alert":
+            continue
         if active_only:
             periods = item.get("active_periods") or []
             if periods:

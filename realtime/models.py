@@ -62,6 +62,9 @@ class FeedMetadata(BaseModel):
     last_success: Optional[str] = None
     http_status: Optional[int] = None
     incrementality: str = "FULL_DATASET"
+    # Entity kinds present in the cached snapshot ("trip_update", "vehicle", "alert").
+    # A feed can carry more than one (e.g. Rzeszów's combined gtfsrt.pb).
+    entity_kinds: List[str] = Field(default_factory=list)
 
 
 class ResponseEnvelope(BaseModel, Generic[T]):

@@ -63,5 +63,155 @@
     "interval": 120,
     "stale_threshold": 300,
     "enabled": true
+  },
+  {
+    "name": "poland_warsaw_vehicle_positions",
+    "feed_type": "vehicle_positions",
+    "url": "https://mkuran.pl/gtfs/warsaw/vehicles.pb",
+    "static_prefix": "f10",
+    "interval": 30,
+    "stale_threshold": 90,
+    "enabled": true
+  },
+  {
+    "name": "poland_warsaw_alerts",
+    "feed_type": "alerts",
+    "url": "https://mkuran.pl/gtfs/warsaw/alerts.pb",
+    "static_prefix": "f10",
+    "interval": 120,
+    "stale_threshold": 300,
+    "enabled": true
+  },
+  {
+    "name": "poland_wkd_trip_updates",
+    "feed_type": "trip_updates",
+    "url": "https://mkuran.pl/gtfs/wkd.pb",
+    "static_prefix": "f9",
+    "interval": 60,
+    "stale_threshold": 180,
+    "enabled": true
+  },
+  {
+    "name": "poland_krakow_trip_updates",
+    "feed_type": "trip_updates",
+    "url": "https://gtfs.ztp.krakow.pl/TripUpdates.pb",
+    "interval": 30,
+    "stale_threshold": 90,
+    "enabled": true
+  },
+  {
+    "name": "poland_krakow_vehicle_positions",
+    "feed_type": "vehicle_positions",
+    "url": "https://gtfs.ztp.krakow.pl/VehiclePositions.pb",
+    "interval": 30,
+    "stale_threshold": 90,
+    "enabled": true
+  },
+  {
+    "name": "poland_krakow_alerts",
+    "feed_type": "alerts",
+    "url": "https://gtfs.ztp.krakow.pl/ServiceAlerts.pb",
+    "interval": 120,
+    "stale_threshold": 300,
+    "enabled": true
+  },
+  {
+    "name": "poland_krakow_tram_trip_updates",
+    "feed_type": "trip_updates",
+    "url": "https://gtfs.ztp.krakow.pl/TripUpdates_T.pb",
+    "static_prefix": "f3",
+    "interval": 30,
+    "stale_threshold": 90,
+    "enabled": true
+  },
+  {
+    "name": "poland_krakow_tram_vehicle_positions",
+    "feed_type": "vehicle_positions",
+    "url": "https://gtfs.ztp.krakow.pl/VehiclePositions_T.pb",
+    "static_prefix": "f3",
+    "interval": 30,
+    "stale_threshold": 90,
+    "enabled": true
+  },
+  {
+    "name": "poland_krakow_tram_alerts",
+    "feed_type": "alerts",
+    "url": "https://gtfs.ztp.krakow.pl/ServiceAlerts_T.pb",
+    "static_prefix": "f3",
+    "interval": 120,
+    "stale_threshold": 300,
+    "enabled": true
+  },
+  {
+    "name": "poland_poznan_trip_updates",
+    "feed_type": "trip_updates",
+    "url": "https://www.ztm.poznan.pl/pl/dla-deweloperow/getGtfsRtFile/?file=trip_updates.pb",
+    "static_prefix": "f27",
+    "interval": 30,
+    "stale_threshold": 90,
+    "enabled": true
+  },
+  {
+    "name": "poland_poznan_vehicle_positions",
+    "feed_type": "vehicle_positions",
+    "url": "https://www.ztm.poznan.pl/pl/dla-deweloperow/getGtfsRtFile/?file=vehicle_positions.pb",
+    "static_prefix": "f27",
+    "interval": 30,
+    "stale_threshold": 90,
+    "enabled": true
+  },
+  {
+    "name": "poland_szczecin_trip_updates",
+    "feed_type": "trip_updates",
+    "url": "https://www.zditm.szczecin.pl/storage/gtfs/gtfs-rt-trips.pb",
+    "static_prefix": "f26",
+    "interval": 30,
+    "stale_threshold": 90,
+    "enabled": true
+  },
+  {
+    "name": "poland_szczecin_vehicle_positions",
+    "feed_type": "vehicle_positions",
+    "url": "https://www.zditm.szczecin.pl/storage/gtfs/gtfs-rt-vehicles.pb",
+    "static_prefix": "f26",
+    "interval": 30,
+    "stale_threshold": 90,
+    "enabled": true
+  },
+  {
+    "name": "poland_szczecin_alerts",
+    "feed_type": "alerts",
+    "url": "https://www.zditm.szczecin.pl/storage/gtfs/gtfs-rt-alerts.pb",
+    "static_prefix": "f26",
+    "interval": 120,
+    "stale_threshold": 300,
+    "enabled": true
+  },
+  {
+    "name": "poland_rzeszow_mpk_trip_updates",
+    "feed_type": "trip_updates",
+    "url": "https://www.mpkrzeszow.pl/gtfs/rt/gtfsrt.pb",
+    "static_prefix": ["f18", "f13"],
+    "interval": 60,
+    "stale_threshold": 180,
+    "enabled": true
+  },
+  {
+    "name": "poland_rzeszow_pks_trip_updates",
+    "feed_type": "trip_updates",
+    "url": "https://www.mpkrzeszow.pl/gtfs-pks/rt/gtfsrt.pb",
+    "static_prefix": "f19",
+    "interval": 60,
+    "stale_threshold": 180,
+    "enabled": true
+  },
+  {
+    "name": "poland_elk_trip_updates",
+    "feed_type": "trip_updates",
+    "url": "https://mkuran.pl/gtfs/elk.pb",
+    "static_prefix": "f6",
+    "interval": 60,
+    "stale_threshold": 180,
+    "enabled": true
   }
 ]

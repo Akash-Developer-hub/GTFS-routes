@@ -703,6 +703,8 @@ class RealtimePoller:
         # Minimum spacing (seconds) between consecutive requests to the same upstream host
         # so multiple feeds sharing one host don't trip collective per-IP rate limits.
         self.host_min_interval = float(os.environ.get("REALTIME_HOST_MIN_INTERVAL_SECONDS", "1.5"))
+        # After a timeout / refused connection, hold off every feed on that host this long.
+        self.host_fail_cooldown = float(os.environ.get("REALTIME_HOST_FAIL_COOLDOWN_SECONDS", "15"))
         self._host_locks: Dict[str, asyncio.Lock] = {}
         self._host_next_allowed: Dict[str, float] = {}
         self._running = False
@@ -933,6 +935,19 @@ class RealtimePoller:
                     meta.fetch_duration_ms,
                 )
                 success = True
+
+            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                # Host is slow/unreachable (TLS handshake timeout, refused, reset on
+                # connect). Retrying now only holds this host's lock for another
+                # timeout window and starves sibling feeds on the same host, so give
+                # up this cycle and make the host's other feeds wait a moment too.
+                self._host_next_allowed[host] = time.monotonic() + max(
+                    self.host_min_interval, self.host_fail_cooldown
+                )
+                last_exc = exc
+                log.debug("Feed %-17s: attempt %d/%d failed (host unreachable, not retrying): %s",
+                            cfg.name, attempt, self.max_retries + 1, exc)
+                break
 
             except Exception as exc:
                 self._host_next_allowed[host] = time.monotonic() + self.host_min_interval
