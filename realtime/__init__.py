@@ -8,6 +8,19 @@ Provides cached polling, normalization, and API routes for:
   - Service Alerts
 """
 
+import logging as _logging
+import os as _os
+
+# uvicorn only configures its own loggers; without a handler here, every INFO
+# line from gtfs_realtime.* (poller/cache) is dropped. Set REALTIME_LOG_LEVEL to tune.
+_rt_log = _logging.getLogger("gtfs_realtime")
+if not _rt_log.handlers:
+    _h = _logging.StreamHandler()
+    _h.setFormatter(_logging.Formatter("%(levelname)-7s %(name)s: %(message)s"))
+    _rt_log.addHandler(_h)
+    _rt_log.setLevel(_os.environ.get("REALTIME_LOG_LEVEL", "INFO").upper())
+    _rt_log.propagate = False
+
 from .models import (
     Alert,
     FeedMetadata,
